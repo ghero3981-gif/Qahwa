@@ -1,0 +1,505 @@
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { randomBytes, randomInt, randomUUID, createHash, scrypt, timingSafeEqual } from 'node:crypto';
+import { Server, type Socket } from 'socket.io';
+import * as E from '../shared/engine.ts';
+import type { Cafe, ChatMsg, Friend, GameView, Profile, RoomSettings, RoomSummary, RoomView } from '../shared/protocol.ts';
+import { createStore, type User } from './store.ts';
+
+interface Room {
+  code: string; settings: RoomSettings; hostId: string;
+  seats: (string | null)[];
+  spectators: string[];
+  game: E.Game | null;
+  lastAction: GameView['lastAction'];
+  actionSeq: number;
+  requests: { spectator: string; player: string }[];
+  grants: { spectator: string; player: string }[];
+  chat: ChatMsg[];
+  touched: number;
+}
+
+const AVATARS = ['☕', '🫖', '🎩', '🕶️', '🧔', '👳', '🧕', '👩', '👨', '👴', '🐪', '🦅'];
+const EMOJIS = ['😂', '😎', '🔥', '👏', '😡', '😭', '🤔', '☕', '💪', '🙈', '👀', '❤️'];
+const CAFES: Cafe[] = ['shams', 'ahmedy', 'khediwy'];
+const rand = (n: number) => randomInt(n);
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const code = (len: number) => Array.from({ length: len }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[randomInt(32)]).join('');
+const clean = (v: unknown, max: number) =>
+  String(v ?? '').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, max);
+const hashPass = (pw: string, salt = randomBytes(16).toString('hex')) =>
+  new Promise<string>((res, rej) => scrypt(pw, salt, 32, (e, k) => (e ? rej(e) : res(`${salt}:${k.toString('hex')}`))));
+
+class Refuse extends Error {}
+const need: (c: unknown, msg: string) => asserts c = (c, msg) => { if (!c) throw new Refuse(msg); };
+
+export async function startServer(opts: { port: number; idleRoomMs?: number }) {
+  const store = await createStore();
+  const users = new Map((await store.loadUsers()).map((u) => [u.id, u]));
+  const rooms = new Map((await store.loadRooms() as Room[]).map((r) => [r.code, { ...r, touched: Date.now() }]));
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((_, res, next) => {
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY' });
+    next();
+  });
+  app.get('/healthz', (_, res) => { res.send('ok'); });
+  const dist = path.resolve(import.meta.dirname, fs.existsSync(path.resolve(import.meta.dirname, '../dist')) ? '../dist' : '.');
+  app.use(express.static(dist));
+  app.use('/voice', (_, res) => { res.status(204).end(); });   // missing recordings must not fall through to the page
+  app.get('/{*any}', (_, res) => { res.sendFile(path.join(dist, 'index.html'), (e) => { if (e) res.status(404).end(); }); });
+
+  const server = http.createServer(app);
+  const io = new Server(server, { maxHttpBufferSize: 8_000, pingInterval: 10_000, pingTimeout: 8_000 });
+
+  const socketsOf = new Map<string, Set<Socket>>();   // userId -> live connections
+  const online = (id: string) => (socketsOf.get(id)?.size ?? 0) > 0;
+  const emitTo = (userId: string, ev: string, data?: unknown) => socketsOf.get(userId)?.forEach((s) => s.emit(ev, data));
+  const roomOf = (userId: string) =>
+    [...rooms.values()].find((r) => r.seats.includes(userId) || r.spectators.includes(userId));
+  const members = (r: Room) => [...r.seats.filter((x): x is string => !!x), ...r.spectators];
+
+  const profile = (u: User): Profile => ({
+    id: u.id, name: u.name, avatar: u.avatar, friendCode: u.friendCode, registered: !!u.username, stats: u.stats,
+  });
+  const playing = (r: Room) => !!r.game && !r.game.result?.matchOver;
+
+  function view(r: Room, userId: string): RoomView {
+    const g = r.game;
+    const seat = r.seats.indexOf(userId);
+    const who = (id: string) => ({ userId: id, name: users.get(id)!.name, avatar: users.get(id)!.avatar });
+    const isSpectator = r.spectators.includes(userId);
+    return {
+      code: r.code, settings: r.settings, hostId: r.hostId,
+      seats: r.seats.map((id, i) => id ? { ...who(id), online: online(id), tiles: g?.hands[i]?.length ?? 0 } : null),
+      spectators: r.spectators.map(who),
+      game: g ? {
+        round: g.round, chain: g.chain, openerIndex: g.openerIndex, turn: g.turn, scores: g.scores,
+        boneyard: g.boneyard.length, version: g.version, result: g.result, carry: g.carry, lastAction: r.lastAction,
+      } : null,
+      you: {
+        userId, seat: seat >= 0 ? seat : null,
+        hand: g && seat >= 0 ? g.hands[seat] : [],
+        can: g && seat >= 0 ? E.options(g, seat) : { play: false, draw: false, pass: false },
+        playable: g && seat >= 0 && !g.result && g.turn === seat
+          ? g.hands[seat].map((t) => ({ id: t.id, ends: E.validEnds(g.chain, t) })).filter((p) => p.ends.length)
+          : [],
+        revealed: g && isSpectator ? r.grants.filter((x) => x.spectator === userId)
+          .map((x) => r.seats.indexOf(x.player)).filter((s) => s >= 0).map((s) => ({ seat: s, hand: g.hands[s] })) : [],
+        requested: r.requests.filter((x) => x.spectator === userId).map((x) => r.seats.indexOf(x.player)),
+        incoming: r.requests.filter((x) => x.player === userId).map((x) => who(x.spectator)),
+        watching: r.grants.filter((x) => x.player === userId).map((x) => who(x.spectator)),
+      },
+    };
+  }
+
+  function sync(r: Room) {
+    r.touched = Date.now();
+    store.saveRoom(r.code, r);
+    for (const id of members(r)) emitTo(id, 'room', view(r, id));
+  }
+
+  const summary = (r: Room): RoomSummary => ({
+    code: r.code, name: r.settings.name, mode: r.settings.mode, cafe: r.settings.cafe,
+    players: r.seats.filter(Boolean).length, seats: r.seats.length, spectators: r.spectators.length,
+    maxSpectators: r.settings.maxSpectators, allowSpectators: r.settings.allowSpectators, playing: playing(r),
+  });
+
+  const dropViewing = (r: Room, id: string) => {
+    r.requests = r.requests.filter((x) => x.spectator !== id && x.player !== id);
+    r.grants = r.grants.filter((x) => x.spectator !== id && x.player !== id);
+  };
+
+  function removeFromRoom(r: Room, id: string) {
+    const seat = r.seats.indexOf(id);
+    if (seat >= 0) {
+      r.seats[seat] = null;
+      // a player who walks out ends the match for everyone
+      if (r.game) { r.game = null; r.lastAction = null; r.grants = []; r.requests = []; io.to(r.code).emit('notice', 'match_abandoned'); }
+    }
+    r.spectators = r.spectators.filter((x) => x !== id);
+    dropViewing(r, id);
+    socketsOf.get(id)?.forEach((s) => s.leave(r.code));
+    emitTo(id, 'room', null);
+    io.to(r.code).emit('presence', { type: 'leave', name: users.get(id)!.name });
+    if (r.hostId === id) r.hostId = r.seats.find(Boolean) ?? r.spectators[0] ?? id;
+    if (!members(r).length) { rooms.delete(r.code); store.deleteRoom(r.code); } else sync(r);
+  }
+
+  function enter(r: Room, userId: string, as: 'player' | 'spectator', wanted?: number) {
+    const current = roomOf(userId);
+    if (current && current !== r) removeFromRoom(current, userId);
+    const already = r.seats.includes(userId) || r.spectators.includes(userId);
+    if (r.seats.includes(userId)) { /* a seated player cannot become a spectator of the same table */ }
+    else if (as === 'player') {
+      need(!playing(r), 'match_in_progress');
+      const seat = Number.isInteger(wanted) && r.seats[wanted!] === null ? wanted! : r.seats.indexOf(null);
+      need(seat >= 0, 'room_full');
+      r.spectators = r.spectators.filter((x) => x !== userId);
+      dropViewing(r, userId);
+      r.seats[seat] = userId;
+      if (r.game) { r.game = null; r.lastAction = null; }
+    } else if (!r.spectators.includes(userId)) {
+      need(r.settings.allowSpectators, 'no_spectators');
+      need(r.spectators.length < r.settings.maxSpectators, 'spectators_full');
+      r.spectators.push(userId);
+    }
+    socketsOf.get(userId)?.forEach((s) => s.join(r.code));
+    if (!already) io.to(r.code).emit('presence', { type: 'join', name: users.get(userId)!.name, userId });
+    sync(r);
+    for (const m of chatFor(r, userId)) emitTo(userId, 'chat', m);
+  }
+
+  const chatFor = (r: Room, id: string) => r.chat.filter((m) => m.channel === 'table' || r.spectators.includes(id));
+
+  function createRoom(userId: string, s: Partial<RoomSettings>): Room {
+    need(rooms.size < 2000, 'server_full');
+    need(s.mode === '1v1' || s.mode === '2v2' || s.mode === '1v1v1', 'bad_request');
+    let c = code(6);
+    while (rooms.has(c)) c = code(6);
+    const settings: RoomSettings = {
+      name: clean(s.name, 30) || `ترابيزة ${users.get(userId)!.name}`,
+      mode: s.mode, cafe: CAFES.includes(s.cafe!) ? s.cafe! : 'shams', isPublic: s.isPublic !== false,
+      allowSpectators: s.allowSpectators !== false,
+      maxSpectators: Math.min(50, Math.max(0, Math.floor(Number(s.maxSpectators ?? 10)) || 0)),
+      allowTileRequests: s.allowTileRequests !== false,
+      rules: E.sanitizeRules(s.rules),
+    };
+    const r: Room = {
+      code: c, settings, hostId: userId, seats: new Array(E.seatCount(settings.mode)).fill(null),
+      spectators: [], game: null, lastAction: null, actionSeq: 0, requests: [], grants: [], chat: [], touched: Date.now(),
+    };
+    rooms.set(c, r);
+    return r;
+  }
+
+  function friendsOf(u: User) {
+    const to = (id: string): Friend | null => {
+      const f = users.get(id);
+      if (!f) return null;
+      const r = online(id) ? roomOf(id) : undefined;
+      return { id, name: f.name, avatar: f.avatar, friendCode: f.friendCode, online: online(id), room: r?.settings.isPublic ? r.code : null };
+    };
+    return { friends: u.friends.map(to).filter(Boolean), requests: u.requests.map(to).filter(Boolean) };
+  }
+
+  function recordStats(r: Room) {
+    const res = r.game!.result!;
+    r.seats.forEach((id, seat) => {
+      const u = users.get(id!)!;
+      if (res.kind === 'domino' && res.winnerSeat === seat) u.stats.dominos++;
+      if (res.matchOver) {
+        u.stats.games++;
+        if (E.sideOf(r.game!.mode, seat) === res.winnerSide) u.stats.wins++;
+        u.stats.points += r.game!.scores[E.sideOf(r.game!.mode, seat)];
+      }
+      store.saveUser(u);
+      emitTo(u.id, 'profile', profile(u));
+    });
+  }
+
+  const afterAction = (r: Room) => {
+    if (r.game!.result) recordStats(r);
+    if (r.game!.result?.matchOver) { r.grants = []; r.requests = []; }   // viewing permission ends with the match
+    sync(r);
+  };
+
+  // ---- connections -------------------------------------------------------
+  const attempts = new Map<string, { n: number; at: number }>();
+  const limited = (key: string, max: number, ms: number) => {
+    const now = Date.now();
+    const a = attempts.get(key);
+    if (!a || now - a.at > ms) { attempts.set(key, { n: 1, at: now }); return false; }
+    return ++a.n > max;
+  };
+  const clientIp = (s: Socket) =>
+    String(s.handshake.headers['x-forwarded-for'] ?? '').split(',').pop()!.trim() || s.handshake.address;
+
+  io.on('connection', (socket) => {
+    let me: User | null = null;
+    const ip = clientIp(socket);
+
+    type Ack = (r: Record<string, unknown>) => void;
+    const on = (ev: string, fn: (data: any) => unknown, needsUser = true) => {
+      socket.on(ev, async (data: unknown, ack?: Ack) => {
+        const reply: Ack = typeof ack === 'function' ? ack : () => {};
+        try {
+          need(!limited(`ev:${socket.id}`, 80, 5000), 'slow_down');
+          need(!needsUser || me, 'not_signed_in');
+          const out = await fn(data && typeof data === 'object' ? data : {});
+          reply({ ok: true, ...(out as object) });
+        } catch (e) {
+          if (e instanceof Refuse || e instanceof E.GameError) reply({ ok: false, error: e.message });
+          else { console.error(ev, e); reply({ ok: false, error: 'server_error' }); }
+        }
+      });
+    };
+
+    const attach = (u: User) => {
+      me = u;
+      if (!socketsOf.has(u.id)) socketsOf.set(u.id, new Set());
+      socketsOf.get(u.id)!.add(socket);
+      const r = roomOf(u.id);
+      if (r) {
+        socket.join(r.code);
+        sync(r);
+        chatFor(r, u.id).forEach((m) => socket.emit('chat', m));
+      } else socket.emit('room', null);
+    };
+    const detach = () => {
+      if (!me) return;
+      const id = me.id;
+      socketsOf.get(id)?.delete(socket);
+      me = null;
+      if (online(id)) return;
+      socketsOf.delete(id);
+      const r = roomOf(id);
+      if (r) { if (r.spectators.includes(id)) dropViewing(r, id); sync(r); }
+    };
+    const newToken = (u: User) => { const t = randomBytes(32).toString('hex'); u.tokenHash = sha(t); return t; };
+
+    on('auth:guest', ({ name, avatar }) => {
+      need(!limited(`guest:${ip}`, 30, 600_000), 'slow_down');
+      let fc = code(8);
+      while ([...users.values()].some((u) => u.friendCode === fc)) fc = code(8);
+      const u: User = {
+        id: randomUUID(), name: clean(name, 20) || `ضيف ${1000 + rand(9000)}`,
+        avatar: AVATARS.includes(avatar) ? avatar : AVATARS[0], tokenHash: '', friendCode: fc,
+        username: null, passHash: null, friends: [], requests: [], stats: { games: 0, wins: 0, dominos: 0, points: 0 },
+      };
+      const token = newToken(u);
+      users.set(u.id, u); store.saveUser(u);
+      detach(); attach(u);
+      return { token, profile: profile(u) };
+    }, false);
+
+    on('auth:token', ({ token }) => {
+      need(typeof token === 'string', 'bad_request');
+      const h = sha(token);
+      const u = [...users.values()].find((x) => x.tokenHash === h);
+      need(u, 'bad_token');
+      detach(); attach(u);
+      return { profile: profile(u) };
+    }, false);
+
+    on('auth:register', async ({ username, password }) => {
+      const name = clean(username, 24).toLowerCase();
+      need(name.length >= 3, 'username_short');
+      need(typeof password === 'string' && password.length >= 8 && password.length <= 100, 'password_short');
+      need(!me!.username, 'already_registered');
+      const passHash = await hashPass(password);
+      need(![...users.values()].some((u) => u.username === name), 'username_taken');
+      me!.username = name; me!.passHash = passHash;
+      store.saveUser(me!);
+      return { profile: profile(me!) };
+    });
+
+    on('auth:login', async ({ username, password }) => {
+      need(!limited(`login:${ip}`, 10, 300_000), 'slow_down');
+      const name = clean(username, 24).toLowerCase();
+      const u = [...users.values()].find((x) => x.username === name);
+      need(u?.passHash && typeof password === 'string' && password.length <= 100, 'bad_login');
+      const [salt] = u.passHash.split(':');
+      const got = await hashPass(password, salt);
+      need(timingSafeEqual(Buffer.from(got), Buffer.from(u.passHash)), 'bad_login');
+      const token = newToken(u); store.saveUser(u);    // signs out the previous device
+      socketsOf.get(u.id)?.forEach((s) => { if (s !== socket) s.disconnect(true); });
+      detach(); attach(u);
+      return { token, profile: profile(u) };
+    }, false);
+
+    on('profile:update', ({ name, avatar }) => {
+      me!.name = clean(name, 20) || me!.name;
+      if (AVATARS.includes(avatar)) me!.avatar = avatar;
+      store.saveUser(me!);
+      const r = roomOf(me!.id); if (r) sync(r);
+      return { profile: profile(me!) };
+    });
+
+    // ---- rooms -----------------------------------------------------------
+    on('rooms:list', () => ({ rooms: [...rooms.values()].filter((r) => r.settings.isPublic && members(r).some(online)).slice(0, 100).map(summary) }));
+    on('room:preview', (d) => {
+      const r = rooms.get(clean(d.code, 6).toUpperCase());
+      need(r, 'no_such_room');
+      return { room: summary(r) };
+    });
+    on('room:create', (d) => {
+      need(!limited(`create:${me!.id}`, 10, 60_000), 'slow_down');
+      const r = createRoom(me!.id, d);
+      enter(r, me!.id, 'player');
+      return { code: r.code };
+    });
+    on('room:quick', ({ mode }) => {
+      const open = [...rooms.values()].find((r) => r.settings.isPublic && r.settings.mode === mode && !playing(r)
+        && r.seats.includes(null) && r.seats.some((id) => id && online(id)));
+      const r = open ?? createRoom(me!.id, { mode, isPublic: true });
+      enter(r, me!.id, 'player');
+      return { code: r.code };
+    });
+    on('room:join', (d) => {
+      need(!limited(`join:${me!.id}`, 30, 60_000), 'slow_down');
+      const r = rooms.get(clean(d.code, 6).toUpperCase());
+      need(r, 'no_such_room');
+      enter(r, me!.id, d.as === 'spectator' ? 'spectator' : 'player', d.seat);
+      return { code: r.code };
+    });
+    const myRoom = () => { const r = roomOf(me!.id); need(r, 'not_in_room'); return r; };
+    on('room:leave', () => { removeFromRoom(myRoom(), me!.id); });
+    on('room:seat', ({ seat }) => {
+      const r = myRoom();
+      need(!playing(r), 'match_in_progress');
+      const from = r.seats.indexOf(me!.id);
+      need(from >= 0 && Number.isInteger(seat) && seat >= 0 && seat < r.seats.length && r.seats[seat] === null, 'seat_taken');
+      r.seats[seat] = me!.id; r.seats[from] = null; r.game = null; sync(r);
+    });
+    on('room:kick', ({ userId }) => {
+      const r = myRoom();
+      need(r.hostId === me!.id && userId !== me!.id && members(r).includes(userId), 'not_allowed');
+      need(!playing(r) || r.spectators.includes(userId) || !online(userId), 'not_allowed');
+      removeFromRoom(r, userId);
+    });
+
+    // ---- game ------------------------------------------------------------
+    const seatOf = (r: Room) => { const s = r.seats.indexOf(me!.id); need(s >= 0, 'not_a_player'); return s; };
+    const fresh = (r: Room, version: unknown) => {
+      need(r.game, 'no_game');
+      need(version === r.game.version, 'stale');       // rejects double taps and replays
+      return r.game;
+    };
+    on('game:start', () => {
+      const r = myRoom();
+      need(r.hostId === me!.id, 'host_only');
+      need(!playing(r), 'match_in_progress');
+      need(r.seats.every((id) => id && online(id)), 'waiting_for_players');
+      r.game = E.newGame(r.settings.mode, r.settings.rules, rand);
+      r.grants = []; r.requests = [];
+      r.lastAction = { n: ++r.actionSeq, type: 'start', seat: r.game.turn };
+      sync(r);
+    });
+    on('game:next', ({ version }) => {
+      const r = myRoom(); seatOf(r);
+      const g = fresh(r, version);
+      need(r.seats.every(Boolean), 'waiting_for_players');
+      E.nextRound(g, rand);
+      r.lastAction = { n: ++r.actionSeq, type: 'start', seat: g.turn };
+      sync(r);
+    });
+    on('game:play', ({ tileId, end, raz3, version }) => {
+      const r = myRoom(); const seat = seatOf(r); const g = fresh(r, version);
+      need(end === 'left' || end === 'right', 'illegal_move');
+      const { dominoed } = E.play(g, seat, String(tileId), end);
+      r.lastAction = { n: ++r.actionSeq, type: 'play', seat, tileId, end, raz3: raz3 === true, domina: dominoed };
+      afterAction(r);
+    });
+    on('game:draw', ({ end, version }) => {
+      const r = myRoom(); const seat = seatOf(r); const g = fresh(r, version);
+      E.draw(g, seat, end);                                  // the tile value only travels in the drawer's own view
+      r.lastAction = { n: ++r.actionSeq, type: 'draw', seat, end };
+      afterAction(r);
+    });
+    on('game:pass', ({ version }) => {
+      const r = myRoom(); const seat = seatOf(r); const g = fresh(r, version);
+      E.pass(g, seat);
+      r.lastAction = { n: ++r.actionSeq, type: 'pass', seat };
+      afterAction(r);
+    });
+
+    // ---- private tile reveal ---------------------------------------------
+    on('reveal:request', ({ seat }) => {
+      const r = myRoom();
+      need(r.spectators.includes(me!.id), 'spectators_only');
+      need(r.settings.allowTileRequests, 'requests_disabled');
+      need(playing(r), 'no_game');
+      const player = r.seats[seat as number];
+      need(player, 'bad_request');
+      const same = (x: { spectator: string; player: string }) => x.spectator === me!.id && x.player === player;
+      need(!r.grants.some(same) && !r.requests.some(same), 'already_requested');
+      need(!limited(`reveal:${me!.id}`, 6, 60_000), 'slow_down');
+      r.requests.push({ spectator: me!.id, player });
+      emitTo(player, 'notice', 'reveal_request');
+      sync(r);
+    });
+    on('reveal:answer', ({ userId, accept }) => {
+      const r = myRoom(); seatOf(r);
+      const i = r.requests.findIndex((x) => x.spectator === userId && x.player === me!.id);
+      need(i >= 0, 'no_request');
+      const [req] = r.requests.splice(i, 1);
+      if (accept === true) r.grants.push(req);
+      emitTo(req.spectator, 'notice', accept === true ? 'reveal_accepted' : 'reveal_rejected');
+      sync(r);
+    });
+    on('reveal:revoke', ({ userId }) => {
+      const r = myRoom(); seatOf(r);
+      r.grants = r.grants.filter((x) => !(x.player === me!.id && x.spectator === userId));
+      sync(r);
+    });
+
+    // ---- chat, friends ---------------------------------------------------
+    on('chat:send', ({ text, emoji }) => {
+      const r = myRoom();
+      need(!limited(`chat:${me!.id}`, 8, 10_000), 'slow_down');
+      const isEmoji = emoji === true;
+      const body = isEmoji ? (EMOJIS.includes(text) ? text : '') : clean(text, 200);
+      need(body, 'empty');
+      // spectators talk among themselves so nobody can coach a player
+      const channel = r.spectators.includes(me!.id) ? 'spectators' : 'table';
+      const msg: ChatMsg = { id: Date.now() * 100 + rand(100), from: me!.name, avatar: me!.avatar, text: body, channel, emoji: isEmoji };
+      r.chat = [...r.chat, msg].slice(-50);
+      store.saveRoom(r.code, r);
+      for (const id of channel === 'table' ? members(r) : r.spectators) emitTo(id, 'chat', msg);
+    });
+    on('friends:list', () => friendsOf(me!));
+    on('friends:add', ({ friendCode }) => {
+      need(!limited(`friend:${me!.id}`, 15, 60_000), 'slow_down');
+      const f = [...users.values()].find((u) => u.friendCode === clean(friendCode, 8).toUpperCase());
+      need(f && f.id !== me!.id, 'no_such_player');
+      if (!f.friends.includes(me!.id) && !f.requests.includes(me!.id)) {
+        f.requests = [...f.requests, me!.id].slice(-50); store.saveUser(f); emitTo(f.id, 'notice', 'friend_request');
+      }
+      return friendsOf(me!);
+    });
+    on('friends:answer', ({ id, accept }) => {
+      need(me!.requests.includes(id), 'no_request');
+      me!.requests = me!.requests.filter((x) => x !== id);
+      const f = users.get(id);
+      if (accept === true && f) {
+        me!.friends = [...new Set([...me!.friends, id])]; f.friends = [...new Set([...f.friends, me!.id])];
+        store.saveUser(f);
+      }
+      store.saveUser(me!);
+      return friendsOf(me!);
+    });
+    on('friends:invite', ({ id }) => {
+      const r = myRoom();
+      need(me!.friends.includes(id) && online(id), 'not_online');
+      need(!limited(`invite:${me!.id}:${id}`, 3, 60_000), 'slow_down');
+      emitTo(id, 'invite', { code: r.code, from: me!.name, room: r.settings.name });
+    });
+
+    socket.on('disconnect', detach);
+  });
+
+  const idle = opts.idleRoomMs ?? 15 * 60_000;
+  const sweeper = setInterval(() => {
+    for (const r of rooms.values()) {
+      if (members(r).some(online)) r.touched = Date.now();
+      else if (Date.now() - r.touched > idle) { rooms.delete(r.code); store.deleteRoom(r.code); }
+    }
+    for (const [k, a] of attempts) if (Date.now() - a.at > 600_000) attempts.delete(k);
+  }, Math.min(30_000, idle));
+
+  await new Promise<void>((res) => server.listen(opts.port, res));
+  return {
+    server,
+    rooms,
+    close: async () => {
+      clearInterval(sweeper);
+      io.disconnectSockets(true);
+      await new Promise<void>((res) => io.close(() => res()));
+      await store.close();
+    },
+  };
+}

@@ -1,0 +1,10 @@
+# Render blueprint. Add DATABASE_URL (any PostgreSQL, e.g. Neon or Supabase) in the dashboard.
+services:
+  - type: web
+    name: qahwt-mashi
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
