@@ -9,8 +9,9 @@ import type { RoomView, ChatMsg } from '../shared/protocol.ts';
 
 process.env.DATA_FILE ??= path.join(os.tmpdir(), `qahwa-test-${process.pid}.json`);
 const PORT = 4600;
+const TIMING = { shuffle: 80, arrive: 400, walk: 100, handle: 80, deliver: 500, collect: 500, offlineSkip: 300 };
 let app: Awaited<ReturnType<typeof startServer>>;
-before(async () => { app = await startServer({ port: PORT }); });
+before(async () => { app = await startServer({ port: PORT, timing: TIMING }); });
 after(async () => { for (const c of clients) c.sock.close(); await app.close(); });
 
 const clients: Client[] = [];
@@ -37,6 +38,13 @@ class Client {
   }
   async ok(ev: string, data: object = {}) { const r = await this.req(ev, data); assert.ok(r.ok, `${ev}: ${r.error}`); return r; }
   async no(ev: string, data: object, error: string) { const r = await this.req(ev, data); assert.equal(r.ok, false, ev); assert.equal(r.error, error, ev); }
+}
+
+/** Start (or continue) and have one player shuffle; resolves once the tiles are dealt. */
+async function begin(ps: Client[], ev: 'game:start' | 'game:next' = 'game:start') {
+  await ps[0].ok(ev, ev === 'game:next' ? { version: ps[0].view!.game!.version } : {});
+  await ps[1].ok('game:shuffle', { id: ps[0].view!.shuffle!.id });
+  for (let i = 0; i < 100 && ps.some((p) => p.view!.shuffle); i++) await sleep(20);
 }
 
 async function table(mode: '1v1' | '2v2' | '1v1v1', n: number, settings: object = {}) {
@@ -79,7 +87,7 @@ for (const [mode, n, size, bone] of [['1v1', 2, 7, 14], ['2v2', 4, 7, 0], ['1v1v
     const extra = await Client.make('late');
     await extra.no('room:join', { code, as: 'player' }, 'room_full');
     await ps[1].no('game:start', {}, 'host_only');
-    await ps[0].ok('game:start');
+    await begin(ps);
     const hands = ps.map((p) => p.view!.you.hand.map((t) => t.id));
     hands.forEach((h) => assert.equal(h.length, size));
     assert.equal(new Set(hands.flat()).size, n * size);
@@ -93,7 +101,7 @@ for (const [mode, n, size, bone] of [['1v1', 2, 7, 14], ['2v2', 4, 7, 0], ['1v1v
 
 test('turn, ownership, duplicate and stale moves are rejected', async () => {
   const { ps } = await table('1v1', 2);
-  await ps[0].ok('game:start');
+  await begin(ps);
   const { turn, version } = ps[0].view!.game!;
   const p = ps[turn], other = ps[1 - turn];
   await other.no('game:play', { tileId: other.view!.you.hand[0].id, end: 'right', version }, 'not_your_turn');
@@ -113,7 +121,7 @@ test('reveal is per spectator, revocable, and ends on leaving', async () => {
   const a = await Client.make('a'), b = await Client.make('b');
   await a.ok('room:join', { code, as: 'spectator' });
   await b.ok('room:join', { code, as: 'spectator' });
-  await ps[0].ok('game:start');
+  await begin(ps);
   const all = ps.flatMap((p) => p.view!.you.hand.map((t) => t.id));
   const h0 = ps[0].view!.you.hand.map((t) => t.id);
   assert.deepEqual(leaked(a.view!, all), []);
@@ -155,12 +163,12 @@ test('private rooms are unlisted but joinable by code', async () => {
 
 test('reconnect and server restart keep the hand and the table', async () => {
   const { ps } = await table('1v1', 2);
-  await ps[0].ok('game:start');
+  await begin(ps);
   const hand = ps[1].view!.you.hand;
   ps[1].sock.close(); await sleep(150);
   assert.equal(ps[0].view!.seats[1]!.online, false);
   await app.close();
-  app = await startServer({ port: PORT });
+  app = await startServer({ port: PORT, timing: TIMING });
   const again = new Client();
   await again.ok('auth:token', { token: ps[1].token });
   assert.deepEqual(again.view!.you.hand, hand);
@@ -170,7 +178,7 @@ test('accounts, stats and friends', async () => {
   const { ps } = await table('1v1', 2, { rules: { targetScore: 0 } });
   const name = `user${Date.now()}`;
   await ps[0].ok('auth:register', { username: name, password: 'correct horse' });
-  await ps[0].ok('game:start');
+  await begin(ps);
   await playRound(ps);
   const phone = new Client();
   await phone.no('auth:login', { username: name, password: 'wrong password' }, 'bad_login');
@@ -181,4 +189,79 @@ test('accounts, stats and friends', async () => {
   await friend.ok('friends:add', { friendCode: r.profile.friendCode });
   await phone.ok('friends:answer', { id: friend.id, accept: true });
   assert.equal((await friend.ok('friends:list')).friends.length, 1);
+});
+
+test('shuffle: face down until one player claims it, then the server deals', async () => {
+  const { ps, code } = await table('2v2', 4);
+  const s = await Client.make('s');
+  await s.ok('room:join', { code, as: 'spectator' });
+  await ps[0].ok('game:start');
+  assert.equal(ps[0].view!.game, null);
+  const id = ps[0].view!.shuffle!.id;
+  await s.no('game:shuffle', { id }, 'not_a_player');
+  const all = await Promise.all(ps.map((p) => p.req('game:shuffle', { id })));
+  assert.equal(all.filter((r) => r.ok).length, 1);
+  const seats = new Set([...ps, s].map((p) => p.view!.shuffle?.seat ?? 'dealt'));
+  assert.equal(seats.size, 1);
+  await sleep(200);
+  assert.ok(ps.every((p) => p.view!.you.hand.length === 7));
+  assert.equal(s.view!.you.hand.length, 0);
+});
+
+test('waiter: order, private until collected, delivery, collection, no restart on reconnect', async () => {
+  const { ps, code } = await table('1v1', 2);
+  const s = await Client.make('s');
+  await s.ok('room:join', { code, as: 'spectator' });
+  await begin(ps);
+  const until = async (phase: string | null) => {
+    for (let i = 0; i < 200; i++) { if ((ps[0].view!.waiter?.phase ?? null) === phase) return Date.now(); await sleep(10); }
+    assert.fail(`waiter never reached ${phase}`);
+  };
+  assert.equal(ps[0].view!.waiter, null);
+  await until('ordering');
+  const id = ps[0].view!.waiter!.id;
+  await s.no('waiter:order', { id, drink: 'tea_mazbout' }, 'not_a_player');
+  await ps[0].no('waiter:order', { id, drink: 'coffee_maria' }, 'bad_request');
+  await ps[0].ok('waiter:order', { id, drink: 'tea_barra' });
+  await ps[0].no('waiter:order', { id, drink: 'tea_ziada' }, 'already_ordered');
+  assert.equal(ps[1].view!.waiter!.status[ps[0].view!.you.seat!], 'ordered');
+  assert.ok(!JSON.stringify(ps[1].view).includes('tea_barra'));
+  assert.ok(!JSON.stringify(s.view).includes('tea_barra'));
+  const again = new Client();                       // same player on a new connection
+  await again.ok('auth:token', { token: ps[0].token });
+  assert.equal(again.view!.waiter!.id, id);
+  assert.equal(again.view!.waiter!.mine, 'tea_barra');
+  await ps[1].ok('waiter:order', { id, drink: null });
+  const collected = ps[0].view!.waiter!.since;
+  assert.equal(ps[0].view!.waiter!.phase, 'leaving');
+  await until('serving');
+  assert.equal(ps[0].view!.waiter!.since - collected, TIMING.deliver);
+  assert.deepEqual(s.view!.waiter!.drinks, [{ seat: 0, drink: 'tea_barra' }]);
+  await until('drinking');
+  const delivered = ps[0].view!.waiter!.since;
+  await until('collecting');
+  assert.equal(ps[0].view!.waiter!.since - delivered, TIMING.collect);
+  await until(null);
+});
+
+test('rafa rafa and both 2v2 counting methods reach the clients', async () => {
+  for (const count2v2 of ['losing_team', 'exclude_winner']) {
+    const { ps } = await table('2v2', 4, { rules: { system: 'rafa', targetScore: 150, count2v2 } });
+    await begin(ps);
+    await playRound(ps);
+    const g = ps[0].view!.game!;
+    const r = g.result!;
+    assert.equal(ps[0].view!.settings.rules.targetScore, 150);
+    assert.equal(r.points, Math.floor((r.raw + 4) / 10) * 10);
+    if (r.winnerSide !== null) {
+      assert.equal(r.counted.length, r.kind === 'domino' && count2v2 === 'exclude_winner' ? 3 : 2);
+      assert.equal(r.raw, r.counted.reduce((a, s) => a + r.pips[s], 0));
+    }
+    assert.deepEqual(g.history.at(-1)!.totals, g.scores);
+    if (!r.matchOver) {
+      await begin(ps, 'game:next');
+      assert.equal(ps[2].view!.game!.round, 2);
+      assert.equal(ps[2].view!.game!.history.length, 1);
+    }
+  }
 });

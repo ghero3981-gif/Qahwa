@@ -8,7 +8,8 @@ export interface Rules {
   nextStarter: 'winner' | 'rotate' | 'highest_double';
   magalli: boolean;
   blockedCompare: 'team_total' | 'lowest_player'; // 2v2 only
-  countPartnerPips: boolean;                      // 2v2: winner also collects partner's pips
+  count2v2: 'losing_team' | 'exclude_winner';     // 2v2 domino: count 2 losers, or everyone but the player who went out
+  system: 'points' | 'rafa';                      // rafa: each round total is rounded to tens
   scoring: 'losers_total' | 'difference';
   tie: 'no_points' | 'carry';
   targetScore: number;                            // 0 = a single round decides
@@ -16,9 +17,15 @@ export interface Rules {
 
 export const DEFAULT_RULES: Rules = {
   firstStarter: 'highest_double', nextStarter: 'winner', magalli: true,
-  blockedCompare: 'team_total', countPartnerPips: false, scoring: 'losers_total',
+  blockedCompare: 'team_total', count2v2: 'losing_team', system: 'points', scoring: 'losers_total',
   tie: 'no_points', targetScore: 101,
 };
+
+/** 0 = a single round decides. */
+export const TARGETS = { points: [101, 151, 201, 0], rafa: [100, 150, 200, 0] } as const;
+
+/** Rafa rafa: last digit 0-5 goes down to the ten, 6-9 goes up. */
+export const rafa = (n: number) => Math.floor((n + 4) / 10) * 10;
 
 export function sanitizeRules(input: unknown): Rules {
   const i = (input ?? {}) as Record<string, unknown>;
@@ -29,10 +36,13 @@ export function sanitizeRules(input: unknown): Rules {
     nextStarter: pick(i.nextStarter, ['winner', 'rotate', 'highest_double'] as const, D.nextStarter),
     magalli: typeof i.magalli === 'boolean' ? i.magalli : D.magalli,
     blockedCompare: pick(i.blockedCompare, ['team_total', 'lowest_player'] as const, D.blockedCompare),
-    countPartnerPips: typeof i.countPartnerPips === 'boolean' ? i.countPartnerPips : D.countPartnerPips,
+    // rooms saved before this setting existed used a boolean
+    count2v2: pick(i.count2v2 ?? (i.countPartnerPips === true ? 'exclude_winner' : undefined), ['losing_team', 'exclude_winner'] as const, D.count2v2),
+    system: pick(i.system, ['points', 'rafa'] as const, D.system),
     scoring: pick(i.scoring, ['losers_total', 'difference'] as const, D.scoring),
     tie: pick(i.tie, ['no_points', 'carry'] as const, D.tie),
-    targetScore: pick(i.targetScore, [0, 51, 101, 151, 201] as const, 101),
+    targetScore: i.system === 'rafa'
+      ? pick(i.targetScore, TARGETS.rafa, 100) : pick(i.targetScore, TARGETS.points, 101),
   };
 }
 
@@ -62,7 +72,9 @@ export interface RoundResult {
   kind: 'domino' | 'blocked';
   winnerSeat: number | null;   // null when the block is a tie
   winnerSide: number | null;
-  points: number;
+  points: number;              // awarded
+  raw: number;                 // before rafa rounding
+  counted: number[];           // seats whose pips were counted
   pips: number[];              // per seat
   hands: Tile[][];             // shown once the round is over
   matchOver: boolean;
@@ -70,6 +82,11 @@ export interface RoundResult {
 
 /** `a` faces the left end of the chain, `b` faces the right end. */
 export interface Placed { a: number; b: number; id: string; seat: number }
+
+export interface RoundRecord {
+  round: number; kind: 'domino' | 'blocked'; winnerSide: number | null;
+  pips: number[]; counted: number[]; raw: number; points: number; totals: number[];
+}
 
 export interface Game {
   mode: Mode;
@@ -85,6 +102,7 @@ export interface Game {
   scores: number[];            // per side
   carry: number;
   result: RoundResult | null;
+  history: RoundRecord[];
   version: number;             // bumps on every accepted action
 }
 
@@ -112,7 +130,7 @@ export function newGame(mode: Mode, rules: Rules, rand: (n: number) => number): 
     : rules.firstStarter === 'random' ? rand(seatCount(mode)) : highestOpening(hands);
   return {
     mode, rules, round: 1, hands, boneyard, chain: [], openerIndex: 0, turn: starter, starter,
-    passes: 0, scores: new Array(sideCount(mode)).fill(0), carry: 0, result: null, version: 1,
+    passes: 0, scores: new Array(sideCount(mode)).fill(0), carry: 0, result: null, history: [], version: 1,
   };
 }
 
@@ -238,22 +256,28 @@ function finish(g: Game, kind: 'domino' | 'blocked', outSeat: number | null) {
     }
   }
 
-  let points = 0;
+  let raw = 0, points = 0;
+  let counted: number[] = [];
   if (winnerSide !== null) {
+    const partnerCounts = g.mode === '2v2' && g.rules.count2v2 === 'exclude_winner' && kind === 'domino';
+    counted = pips.map((_, seat) => seat).filter((seat) =>
+      sideOf(g.mode, seat) !== winnerSide || (partnerCounts && seat !== winnerSeat));
     const losers = sideTotal.filter((_, s) => s !== winnerSide);
     const own = sideTotal[winnerSide];
-    points = g.rules.scoring === 'difference'
+    raw = g.rules.scoring === 'difference'
       ? losers.reduce((s, v) => s + Math.max(0, v - own), 0)
       : losers.reduce((s, v) => s + v, 0);
-    if (g.mode === '2v2' && g.rules.countPartnerPips && kind === 'domino') points += own;
-    points += g.carry;
+    if (partnerCounts) raw += own;          // the player who went out holds nothing, so this is the partner
+    raw += g.carry;
     g.carry = 0;
+    points = g.rules.system === 'rafa' ? rafa(raw) : raw;
     g.scores[winnerSide] += points;
   } else if (g.rules.tie === 'carry') {
     g.carry += Math.min(...sideTotal);
   }
+  g.history.push({ round: g.round, kind, winnerSide, pips, counted, raw, points, totals: g.scores.slice() });
 
   const matchOver = winnerSide !== null &&
     (g.rules.targetScore === 0 || g.scores[winnerSide] >= g.rules.targetScore);
-  g.result = { kind, winnerSeat, winnerSide, points, pips, hands: g.hands.map((h) => h.slice()), matchOver };
+  g.result = { kind, winnerSeat, winnerSide, points, raw, counted, pips, hands: g.hands.map((h) => h.slice()), matchOver };
 }

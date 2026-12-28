@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { Cafe, Friend, Profile, RoomSummary } from '../../shared/protocol.ts';
-import { DEFAULT_RULES, type Mode, type Rules } from '../../shared/engine.ts';
+import { DEFAULT_RULES, TARGETS, type Mode, type Rules } from '../../shared/engine.ts';
 import { req, socket, storage } from './net.ts';
 import { AudioSettings, Logo, Modal } from './ui.tsx';
-import { CAFE_NAMES, MODES, say } from './text.ts';
+import { CAFE_NAMES, LIGHTS, MODES, say } from './text.ts';
 import { sfx, startAmbience } from './audio.ts';
 
 export type Panel = 'quick' | 'create' | 'join' | 'watch' | 'friends' | 'settings' | 'profile' | null;
@@ -82,7 +82,7 @@ function Scenery() {
 }
 
 function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; onCreate(s: object): void }) {
-  const [s, set] = useState({ name: '', mode: '1v1' as Mode, cafe, isPublic: true, allowSpectators: true, maxSpectators: 10, allowTileRequests: true });
+  const [s, set] = useState({ name: '', mode: '1v1' as Mode, cafe, lighting: 'asri' as 'asri' | 'sahranin', isPublic: true, allowSpectators: true, maxSpectators: 10, allowTileRequests: true });
   const [rules, setRules] = useState<Rules>(DEFAULT_RULES);
   const up = (p: Partial<typeof s>) => set({ ...s, ...p });
   const select = <K extends keyof Rules>(k: K, label: string, opts: [Rules[K], string][]) => (
@@ -98,6 +98,31 @@ function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; 
         <label><span>اسم الروم</span><input value={s.name} maxLength={30} placeholder="سهرة الخميس" onChange={(e) => up({ name: e.target.value })} /></label>
         <div className="segmented">{(Object.keys(MODES) as Mode[]).map((m) => <button type="button" key={m} aria-pressed={s.mode === m} onClick={() => up({ mode: m })}>{MODES[m]}</button>)}</div>
         <label><span>القهوة</span><select value={s.cafe} onChange={(e) => up({ cafe: e.target.value as Cafe })}>{Object.entries(CAFE_NAMES).map(([k, v]) => <option key={k} value={k}>{v.name}</option>)}</select></label>
+        <div className="previews" role="radiogroup" aria-label="الإضاءة">
+          {(Object.keys(LIGHTS) as (keyof typeof LIGHTS)[]).map((l) => (
+            <button type="button" role="radio" aria-checked={s.lighting === l} key={l} onClick={() => up({ lighting: l })}>
+              <img src={`/preview/${s.cafe}-${l}.jpg`} alt="" /><span>{LIGHTS[l]}</span>
+            </button>
+          ))}
+        </div>
+        <div className="segmented" aria-label="نظام الحساب">
+          {([['points', 'نقطة بنقطة'], ['rafa', 'رفع رفع']] as const).map(([v, t]) => (
+            <button type="button" key={v} aria-pressed={rules.system === v} onClick={() => setRules({ ...rules, system: v, targetScore: TARGETS[v][0] })}>{t}</button>
+          ))}
+        </div>
+        <small>{rules.system === 'rafa' ? 'نقط كل دور بتتقرّب: آخر رقم من ٠ لـ ٥ ينزل، ومن ٦ لـ ٩ يطلع.' : 'النقط بتتحسب زي ما هي.'}</small>
+        <div className="segmented" aria-label="الدور على كام">
+          {TARGETS[rules.system].map((t) => <button type="button" key={t} aria-pressed={rules.targetScore === t} onClick={() => setRules({ ...rules, targetScore: t })}>{t || 'دور واحد'}</button>)}
+        </div>
+        {s.mode === '2v2' && (
+          <fieldset className="stack">
+            <legend>حساب الخسارة في ٢ ضد ٢</legend>
+            {([['exclude_winner', 'تلات لعيبة', 'اللي دمنن بس هو اللي مش محسوب: بلاط شريكه + الاتنين المنافسين.'], ['losing_team', 'الفريق الخسران بس', 'بلاط اتنين الفريق الخسران، والفريق الكسبان مش محسوب.']] as const).map(([v, t, d]) => (
+              <label className="check" key={v}><input type="radio" name="count2v2" checked={rules.count2v2 === v} onChange={() => setRules({ ...rules, count2v2: v })} /><span><b>{t}</b><small>{d}</small></span></label>
+            ))}
+            <small>في القفلة محدش دمنن، فبيتحسب بلاط الفريق الخسران بس.</small>
+          </fieldset>
+        )}
         <label className="check"><input type="checkbox" checked={!s.isPublic} onChange={(e) => up({ isPublic: !e.target.checked })} />روم خاصة (بالكود بس)</label>
         <label className="check"><input type="checkbox" checked={s.allowSpectators} onChange={(e) => up({ allowSpectators: e.target.checked })} />المتفرجين مسموح</label>
         {s.allowSpectators && <>
@@ -107,13 +132,11 @@ function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; 
         <details>
           <summary>قوانين القعدة</summary>
           <div className="stack">
-            {select('targetScore', 'الدور على كام', [[101, '١٠١'], [51, '٥١'], [151, '١٥١'], [201, '٢٠١'], [0, 'عشرة واحدة']])}
             {select('firstStarter', 'مين يبدأ أول مرة', [['highest_double', 'أكبر دُش'], ['random', 'قرعة'], ['seat1', 'صاحب الكرسي الأول']])}
             {select('nextStarter', 'مين يبدأ بعد كده', [['winner', 'اللي كسب'], ['rotate', 'بالدور'], ['highest_double', 'أكبر دُش']])}
             {select('scoring', 'الحساب', [['losers_total', 'مجموع بلاط الخسرانين'], ['difference', 'الفرق بس']])}
             {select('tie', 'لو القفلة تعادل', [['no_points', 'محدش ياخد'], ['carry', 'النقط تترحّل']])}
             {s.mode === '2v2' && select('blockedCompare', 'القفلة في ٢ ضد ٢', [['team_total', 'مجموع الفريق'], ['lowest_player', 'أقل لاعب']])}
-            {s.mode === '2v2' && <label className="check"><input type="checkbox" checked={rules.countPartnerPips} onChange={(e) => setRules({ ...rules, countPartnerPips: e.target.checked })} />حساب بلاط الشريك مع الدومنة</label>}
             <label className="check"><input type="checkbox" checked={rules.magalli} onChange={(e) => setRules({ ...rules, magalli: e.target.checked })} />مِجَلّي (لو مقفولة يبقى "باس" عادي)</label>
           </div>
         </details>

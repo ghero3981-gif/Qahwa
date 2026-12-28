@@ -125,10 +125,25 @@ export function wallTexture(cafe: 'shams' | 'ahmedy' | 'khediwy') {
 
 export function floorTexture(cafe: 'shams' | 'ahmedy' | 'khediwy') {
   const [c, g] = canvas(512, 512);
-  const [a, b] = { shams: ['#8a6f55', '#6d5540'], ahmedy: ['#3d2c22', '#46332a'], khediwy: ['#d8c9a8', '#4a2c20'] }[cafe];
+  const [a, b] = { shams: ['#8a5a3a', '#75492e'], ahmedy: ['#3d2c22', '#46332a'], khediwy: ['#8f8a6e', '#7d7a5f'] }[cafe];   // garden paving
   for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) { g.fillStyle = (x + y) % 2 ? a : b; g.fillRect(x * 128, y * 128, 128, 128); }
   const t = tex(c);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(10, 10);
+  return t;
+}
+
+/** Woven cloth: used for the navy domino surface and the grey chairs. */
+export function fabricTexture(base: string) {
+  const [c, g] = canvas(256, 256);
+  g.fillStyle = base; g.fillRect(0, 0, 256, 256);
+  const r = seeded(77);
+  for (let i = 0; i < 256; i += 3) {
+    g.fillStyle = `rgba(255,255,255,${0.04 + r() * 0.07})`; g.fillRect(i, 0, 1, 256);
+    g.fillStyle = `rgba(0,0,0,${0.08 + r() * 0.1})`; g.fillRect(0, i, 256, 1);
+  }
+  const t = tex(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(4, 4);
   return t;
 }

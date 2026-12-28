@@ -4,7 +4,10 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { layoutChain } from '../../../shared/layout.ts';
 import type { End, Tile } from '../../../shared/engine.ts';
 import type { Cafe, RoomView } from '../../../shared/protocol.ts';
-import { woodTexture, faceTexture, backTexture, wallTexture, floorTexture } from './textures.ts';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { faceTexture, backTexture } from './textures.ts';
+import { buildEnvironment, type Environment } from './environments.ts';
+import { Waiter, makeArm } from './waiter.ts';
 import { sfx } from '../audio.ts';
 
 export type HandMode = 'hold' | 'table';
@@ -14,12 +17,6 @@ export interface SceneCallbacks {
   draw(end: End): void;
 }
 export interface Label { seat: number; x: number; y: number }
-
-const LOOK: Record<Cafe, { wood: [string, string, number]; rim: string; light: number; sky: number; bg: string }> = {
-  shams: { wood: ['#9a5f2c', '#4a260d', 1], rim: '#5a3014', light: 0xffd08a, sky: 0xfff0d0, bg: '#3a2410' },
-  ahmedy: { wood: ['#5b3624', '#241108', 0.18], rim: '#b08d57', light: 0xffe4c4, sky: 0xf4ecff, bg: '#1d1411' },
-  khediwy: { wood: ['#6e2f1b', '#2c0e07', 0.55], rim: '#c39a4e', light: 0xffc77a, sky: 0xffe0c0, bg: '#22100b' },
-};
 
 const TW = 1, TL = 2, TH = 0.42;
 const tileGeo = new RoundedBoxGeometry(TW * 0.96, TH, TL * 0.98, 3, 0.09);
@@ -56,9 +53,20 @@ export class TableScene {
   private play = new THREE.Group();          // chain, boneyard, opponents
   private hand = new THREE.Group();
   private markers = new THREE.Group();
-  private lamp = new THREE.PointLight(0xffd08a, 130, 70, 1.6);
-  private fan = new THREE.Group();
-  private steam: THREE.Mesh[] = [];
+  private env: Environment | null = null;
+  private waiter: Waiter | null = null;
+  private lighting: string | null = null;
+  private detail = matchMedia('(pointer: coarse)').matches ? 0.6 : 1;
+  private people: { group: THREE.Group; arms: ReturnType<typeof makeArm>[] }[] = [];
+  private pile: { obj: THREE.Object3D; x: number; z: number; turn: number; speed: number; lift: number }[] = [];
+  private mixers: THREE.Group[] = [];
+  private lastMix = 0;
+  private sips = new Map<number, number>();
+  private offset = 0;                         // server clock minus this device's clock
+  private frameMs = 16;
+  private frames = 0;
+  private lastFrame = 0;
+  private moving = false;
   private view: RoomView | null = null;
   private cafe: Cafe | null = null;
   private selected: string | null = null;
@@ -79,8 +87,15 @@ export class TableScene {
 
   constructor(private host: HTMLElement, private cb: SceneCallbacks, private onLabels: (l: Label[]) => void) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, this.detail < 1 ? 1.25 : 2));
+    // soft studio reflections for the PBR materials
+    if (this.detail === 1) {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+    }
     this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     host.appendChild(this.renderer.domElement);
@@ -107,8 +122,11 @@ export class TableScene {
   // ---- public state ------------------------------------------------------
   update(view: RoomView, selected: string | null, handMode: HandMode, flipped: Set<string>) {
     const prev = this.view;
+    if (view !== prev) this.offset = view.now - Date.now();
     this.view = view; this.selected = selected; this.handMode = handMode; this.flipped = flipped;
     if (this.cafe !== view.settings.cafe) { this.cafe = view.settings.cafe; this.buildRoom(view.settings.cafe); }
+    this.applyLighting();
+    this.renderer.shadowMap.needsUpdate = true;
     const spectatorChanged = !prev || (prev.you.seat === null) !== (view.you.seat === null);
     if (spectatorChanged) this.placeCamera();
     const a = view.game?.lastAction ?? null;
@@ -179,78 +197,137 @@ export class TableScene {
 
   // ---- static room -------------------------------------------------------
   private buildRoom(cafe: Cafe) {
-    const L = LOOK[cafe], R = this.room;
-    R.clear(); this.steam = [];
-    this.scene.background = new THREE.Color(L.bg);
-    this.scene.fog = new THREE.Fog(L.bg, 70, 130);
-    const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D = R) => {
-      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.receiveShadow = m.castShadow = true; parent.add(m); return m;
+    if (this.env) this.room.remove(this.env.root);
+    if (this.waiter) this.scene.remove(this.waiter.root);
+    this.env = buildEnvironment(cafe, this.detail);
+    this.waiter = new Waiter(cafe);
+    this.room.add(this.env.root);
+    this.scene.add(this.waiter.root);
+    this.lighting = null;
+  }
+
+  private applyLighting() {
+    const mode = this.view!.settings.lighting;
+    if (this.lighting === mode) return;
+    this.lighting = mode;
+    this.env!.setLighting(mode, this.renderer, this.scene);
+  }
+
+  /** Lower the load if the device cannot keep up: resolution first, then shadows. */
+  private adapt(dt: number) {
+    if (dt <= 0 || dt > 500) return;                       // tab was in the background
+    this.frameMs += (dt - this.frameMs) * 0.05;
+    if (++this.frames < 120 || this.frameMs < 27) return;
+    this.frames = 0;
+    const ratio = this.renderer.getPixelRatio();
+    if (ratio > 1) this.renderer.setPixelRatio(Math.max(1, ratio - 0.25));
+    else if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.enabled = false;
+      this.scene.traverse((o) => { const m = (o as THREE.Mesh).material as THREE.Material | undefined; if (m) m.needsUpdate = true; });
+    } else return;
+    this.renderer.setSize(this.host.clientWidth, this.host.clientHeight);
+  }
+
+  /** Where each seat's drink stands: beside the player, away from the dominoes. */
+  private cupSpots() {
+    const v = this.view!;
+    const x = Math.min(8.6, this.bound - 0.5);
+    return v.seats.map((_, seat) => {
+      const side = this.sideOfSeat(seat);
+      const [sx, sz] = [[x, 5.4], [9.8, 5.8], [-x, -4.4], [-9.8, 5.8]][side];
+      return new THREE.Vector3(sx, 0.02, sz);
+    });
+  }
+
+  // ---- shuffle: face-down tiles only, positions are decoration and unrelated to the deal ----
+  private buildPile() {
+    const v = this.view!;
+    const n = v.settings.mode === '1v1v1' ? 27 : 28;
+    let seed = v.shuffle!.id * 7919 + 13;
+    const r = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+    this.pile = [];
+    for (let i = 0; i < n; i++) {
+      const t = makeTile();
+      t.scale.setScalar(0.85);
+      const col = (i % 7) - 3, row = Math.floor(i / 7) - 1.5;
+      this.play.add(t);
+      this.pile.push({ obj: t, x: col * 1.25 + (r() - 0.5) * 0.7, z: row * 1.9 + (r() - 0.5) * 0.7, turn: (r() - 0.5) * 1.6, speed: (r() < 0.5 ? -1 : 1) * (1.5 + r() * 2.5), lift: i * 0.004 });
+    }
+    this.mixers = [-1, 1].map(() => {
+      const hand = new THREE.Group();
+      const skin = new THREE.MeshStandardMaterial({ color: 0xb9825a, roughness: 0.85 });
+      const palm = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12), skin);
+      palm.scale.set(1, 0.4, 1.2);
+      hand.add(palm);
+      for (let f = 0; f < 4; f++) { const finger = new THREE.Mesh(new THREE.CapsuleGeometry(0.19, 1, 4, 8), skin); finger.rotation.x = Math.PI / 2; finger.position.set(-0.66 + f * 0.44, 0, -1.45); hand.add(finger); }
+      hand.visible = false;
+      this.play.add(hand);
+      return hand;
+    });
+  }
+
+  private animatePile(serverNow: number) {
+    const s = this.view!.shuffle!;
+    const running = s.state === 'animating';
+    const k = running ? THREE.MathUtils.clamp((serverNow - s.startAt) / (s.until - s.startAt), 0, 1) : 0;
+    const mix = Math.sin(k * Math.PI);                      // gather speed, then settle
+    for (const p of this.pile) {
+      const a = k * Math.PI * 2 * Math.round(p.speed);
+      const c = Math.cos(a * mix), sn = Math.sin(a * mix);
+      p.obj.position.set(p.x * c - p.z * sn + Math.sin(k * 40 + p.speed * 3) * mix * 0.7, 0.2 + p.lift, p.x * sn + p.z * c + Math.cos(k * 33 + p.speed * 5) * mix * 0.6);
+      p.obj.rotation.y = p.turn + a * mix * 0.8;
+    }
+    const side = s.seat === null ? 0 : this.sideOfSeat(s.seat);
+    const yaw = [0, Math.PI / 2, Math.PI, -Math.PI / 2][side];
+    this.mixers.forEach((hand, i) => {
+      hand.visible = running && k < 0.97;
+      const a = k * 26 + i * Math.PI;
+      hand.position.set((i ? 2.4 : -2.4) + Math.cos(a) * 1.8, 1, 1.2 + Math.sin(a) * 2.2).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+      hand.rotation.y = yaw + Math.sin(a) * 0.3;
+    });
+    if (running && k < 0.95 && performance.now() - this.lastMix > 170) { this.lastMix = performance.now(); sfx('shuffle'); }
+  }
+
+  /** Other players lift their own cup now and then; yours lifts toward you. */
+  private animateDrinking(t: number, spots: THREE.Vector3[]) {
+    const w = this.view!.waiter;
+    const drinking = w?.phase === 'drinking';
+    const cycle = (seat: number) => {
+      const k = ((t + seat * 2.3) % 9) / 3;                 // three seconds of sipping every nine
+      return drinking && this.waiter!.cupOf(seat) && k < 1 ? Math.sin(k * Math.PI) : 0;
     };
-    const std = (color: THREE.ColorRepresentation, o: THREE.MeshStandardMaterialParameters = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...o });
-
-    R.add(new THREE.HemisphereLight(L.sky, 0x2a180c, 1.25));
-    const sun = new THREE.DirectionalLight(L.light, 1.1);
-    sun.position.set(-8, 24, 10); sun.castShadow = true;
-    sun.shadow.mapSize.set(1024, 1024);
-    Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 16, bottom: -16, far: 60 });
-    R.add(sun);
-    this.lamp.color.setHex(L.light); this.lamp.position.set(0, 11, -2); R.add(this.lamp);
-
-    // table: top, raised rim, legs
-    const top = new THREE.MeshStandardMaterial({ map: woodTexture(...L.wood), roughness: cafe === 'ahmedy' ? 0.28 : 0.55 });
-    const rim = std(L.rim, cafe === 'shams' ? {} : { metalness: cafe === 'ahmedy' ? 0.6 : 0.4, roughness: 0.4 });
-    add(new THREE.BoxGeometry(22, 0.8, 19), top, 0, -0.4, 0.5);
-    for (const [w, d, x, z] of [[23, 0.6, 0, -9.3], [23, 0.6, 0, 10.3], [0.6, 20.2, -11.2, 0.5], [0.6, 20.2, 11.2, 0.5]]) add(new THREE.BoxGeometry(w, 0.9, d), rim, x, -0.35, z);
-    for (const x of [-10, 10]) for (const z of [-8, 9]) add(new THREE.CylinderGeometry(0.5, 0.35, 9, 10), rim, x, -5, z);
-
-    const floor = add(new THREE.PlaneGeometry(160, 160), new THREE.MeshStandardMaterial({ map: floorTexture(cafe) }), 0, -9.6, 0);
-    floor.rotation.x = -Math.PI / 2;
-    add(new THREE.PlaneGeometry(96, 36), new THREE.MeshBasicMaterial({ map: wallTexture(cafe), color: 0xbbbbbb }), 0, 7, -34);
-
-    // tea glasses on the far corners
-    const glass = new THREE.MeshPhysicalMaterial({ color: 0xffffff, transparent: true, opacity: 0.28, roughness: 0.05 });
-    const tea = std(0x8a2f08, { roughness: 0.2 });
-    for (const [x, z] of [[-9.6, -7.4], [9.6, -7.4], [9.8, 6.5]]) {
-      add(new THREE.CylinderGeometry(0.62, 0.62, 0.08, 20), std(cafe === 'ahmedy' ? 0xf6f1e8 : 0xb9bcc0, { metalness: 0.4 }), x, 0.04, z);
-      add(new THREE.CylinderGeometry(0.34, 0.27, 0.8, 16), tea, x, 0.5, z);
-      add(new THREE.CylinderGeometry(0.42, 0.3, 1.25, 16, 1, true), glass, x, 0.72, z);
-      const s = add(new THREE.SphereGeometry(0.22, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.1, depthWrite: false }), x, 1.5, z);
-      s.castShadow = false; s.userData.base = { x, z, o: Math.random() * 3 }; this.steam.push(s);
-    }
-    if (cafe !== 'ahmedy') {
-      const ash = std(cafe === 'shams' ? 0xaab0b5 : 0x9a6a2a, { metalness: 0.7, roughness: 0.35 });
-      add(new THREE.CylinderGeometry(0.75, 0.6, 0.3, 20), ash, -9.7, 0.15, 6.2);
-      add(new THREE.CylinderGeometry(0.55, 0.55, 0.05, 20), std(0x333030), -9.7, 0.31, 6.2);
-    } else {
-      add(new THREE.CylinderGeometry(0.5, 0.4, 0.7, 16), std(0x2f4a38), -9.7, 0.35, 6.2);
-      add(new THREE.SphereGeometry(0.65, 10, 8), std(0x3f6b3a), -9.7, 1.15, 6.2);
-    }
-
-    // chairs and neighbouring tables
-    const chairMat = std(cafe === 'ahmedy' ? 0x8b6a4f : 0x4a2712);
-    const chair = (x: number, z: number, ry: number) => {
-      const g = new THREE.Group();
-      add(new THREE.BoxGeometry(5, 0.5, 4), chairMat, 0, -4.2, 0, g);
-      for (const lx of [-2.2, 2.2]) for (const lz of [-1.7, 1.7]) add(new THREE.BoxGeometry(0.35, 5.2, 0.35), chairMat, lx, -7, lz, g);
-      for (const lx of [-2.2, 2.2]) add(new THREE.BoxGeometry(0.35, 6, 0.35), chairMat, lx, -1.2, -1.7, g);
-      for (const y of [0, 1.5]) add(new THREE.BoxGeometry(4.6, 0.6, 0.25), chairMat, 0, y, -1.7, g);
-      g.position.set(x, 0, z); g.rotation.y = ry; R.add(g);
+    const sipped = (seat: number, k: number) => {
+      if (k > 0.95 && t - (this.sips.get(seat) ?? 0) > 4) { this.sips.set(seat, t); sfx('sip'); }
     };
-    chair(0, -13.5, 0); chair(-14.5, 0, Math.PI / 2); chair(14.5, 0, -Math.PI / 2);
-    for (const [x, z] of [[-26, -22], [27, -20]]) {
-      add(new THREE.CylinderGeometry(4, 4, 0.4, 24), chairMat, x, -2.5, z);
-      add(new THREE.CylinderGeometry(0.4, 0.8, 7, 10), chairMat, x, -6, z);
-      chair(x + 5, z, -Math.PI / 2);
+    for (const p of this.people) {
+      const seat = p.group.userData.seat as number;
+      const k = cycle(seat);
+      p.group.updateMatrixWorld(true);
+      const rest = new THREE.Vector3(1.7, -0.3, 2.6);
+      const cup = this.waiter!.cupOf(seat);
+      p.arms.forEach((arm, i) => {
+        const s = i ? 1 : -1;
+        let target = new THREE.Vector3(s * 1.7, -0.3, 2.6);
+        if (i === 1 && k > 0 && cup) {
+          const table = p.group.worldToLocal(spots[seat].clone().setY(0.8));
+          const mouth = new THREE.Vector3(0.2, 3.3, 1.4);
+          target = k < 0.45 ? rest.clone().lerp(table, k / 0.45) : table.lerp(mouth, (k - 0.45) / 0.55);
+          if (k >= 0.45) cup.position.copy(p.group.localToWorld(target.clone())).y -= 0.6;
+          else cup.position.copy(spots[seat]);
+          sipped(seat, k);
+        }
+        arm.reach(new THREE.Vector3(s * 1.7, 1.4, 0), target, new THREE.Vector3(s, -1, -0.3));
+      });
     }
-    // hanging lamps and a slow ceiling fan
-    const glow = new THREE.MeshBasicMaterial({ color: L.light });
-    for (const x of [-18, 18]) {
-      add(new THREE.ConeGeometry(2, 1.6, 20, 1, true), std(cafe === 'khediwy' ? 0xc39a4e : 0x2b2b2b, { side: THREE.DoubleSide, metalness: 0.5 }), x, 11, -22);
-      add(new THREE.SphereGeometry(0.7, 12, 10), glow, x, 10.3, -22);
-    }
-    this.fan = new THREE.Group();
-    for (let i = 0; i < 4; i++) { const b = add(new THREE.BoxGeometry(7, 0.12, 1.3), chairMat, 0, 0, 0, this.fan); b.rotation.y = (i * Math.PI) / 2; b.position.set(Math.cos(b.rotation.y) * 3.8, 0, -Math.sin(b.rotation.y) * 3.8); }
-    this.fan.position.set(0, 15, -26); R.add(this.fan);
+    const me = this.view!.you.seat;
+    if (me === null || !drinking) return;
+    const cup = this.waiter!.cupOf(me);
+    if (!cup) return;
+    const k = cycle(me);
+    const near = this.camera.localToWorld(new THREE.Vector3(3.2, -2.6, -11));
+    cup.position.lerpVectors(spots[me], near, k * 0.8);
+    cup.rotation.x = k * 0.35;
+    sipped(me, k);
   }
 
   // ---- table contents ----------------------------------------------------
@@ -264,7 +341,8 @@ export class TableScene {
   private buildPlay(animate: boolean) {
     const v = this.view!;
     this.play.clear(); this.markers.clear();
-    const g = v.game;
+    const g = v.shuffle ? null : v.game;
+    this.people = []; this.pile = []; this.mixers = [];
 
     // the other players, seated, with their tiles face down
     v.seats.forEach((s, seat) => {
@@ -278,6 +356,7 @@ export class TableScene {
         person.position.set(out[0], 0, out[1]);
         this.play.add(person);
       }
+      if (v.shuffle) return;
       const revealed = v.you.revealed.find((r) => r.seat === seat)?.hand
         ?? (g?.result ? g.result.hands[seat] : undefined);
       const count = revealed ? revealed.length : s?.tiles ?? 0;
@@ -291,6 +370,7 @@ export class TableScene {
         this.play.add(t);
       }
     });
+    if (v.shuffle) return this.buildPile();
     if (!g) return;
 
     // the chain
@@ -366,6 +446,11 @@ export class TableScene {
     hair.position.y = 3.7;
     g.add(torso, head, hair);
     g.userData.seat = seat;
+    const out = this.sideOfSeat(seat);
+    g.rotation.y = [Math.PI, -Math.PI / 2, 0, Math.PI / 2][out];          // face the table
+    const arms = [makeArm(body), makeArm(body)];
+    arms.forEach((a) => g.add(a.group));
+    this.people.push({ group: g, arms });
     return g;
   }
 
@@ -373,7 +458,7 @@ export class TableScene {
   private buildHand() {
     const v = this.view!;
     this.hand.clear();
-    if (v.you.seat === null || !v.game) return;
+    if (v.you.seat === null || !v.game || v.shuffle) return;
     const cards: Tile[] = v.you.hand;
     const n = cards.length;
     const perRow = this.portrait ? 7 : 12;
@@ -504,8 +589,11 @@ export class TableScene {
   private frame = (now: number) => {
     this.raf = requestAnimationFrame(this.frame);
     // full frame rate only while something moves; the idle fan and steam need far less (saves phone battery)
-    const busy = this.anims.length > 0 || this.shake > 0.01 || !!this.drag;
-    if (!busy && now - this.drawnAt < 45) return;
+    this.adapt(now - this.lastFrame);
+    this.lastFrame = now;
+    const busy = this.anims.length > 0 || this.shake > 0.01 || !!this.drag || this.moving || this.view?.shuffle?.state === 'animating';
+    // idle scene (fan, steam, sipping): a few frames a second, fewer still on a slow device
+    if (!busy && now - this.drawnAt < THREE.MathUtils.clamp(this.frameMs * 3, 70, 400)) return;
     this.drawnAt = now;
     for (const a of this.anims) {
       const k = Math.min(1, (now - a.start) / a.dur);
@@ -523,13 +611,16 @@ export class TableScene {
     }
     this.anims = this.anims.filter((a) => now - a.start < a.dur);
     const t = now / 1000;
-    this.fan.rotation.y = t * 1.1;
-    this.lamp.intensity = 130 + Math.sin(t * 2.3) * 4;
-    for (const s of this.steam) {
-      const b = s.userData.base, k = (t * 0.35 + b.o) % 1;
-      s.position.set(b.x + Math.sin(t + b.o) * 0.12, 1.35 + k * 1.3, b.z);
-      (s.material as THREE.MeshBasicMaterial).opacity = 0.14 * (1 - k);
+    this.env?.animate(t);
+    if (this.view && this.waiter) {
+      const serverNow = Date.now() + this.offset;
+      const spots = this.cupSpots();
+      const w = this.view.waiter;
+      this.moving = this.waiter.update(w, w ? serverNow - w.since : 0, spots, t);
+      this.animateDrinking(t, spots);
+      if (this.view.shuffle) this.animatePile(serverNow);
     }
+    if (busy) this.renderer.shadowMap.needsUpdate = true;
     this.camera.position.copy(this.camBase);
     if (this.shake > 0.01) {
       this.camera.position.x += (Math.random() - 0.5) * this.shake * 0.45;

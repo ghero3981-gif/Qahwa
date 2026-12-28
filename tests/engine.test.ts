@@ -114,3 +114,25 @@ function assertNoOverlap(g: E.Game, bound: number) {
       `overlap ${i}/${j} bound ${bound} chain ${g.chain.map((c) => c.a + '' + c.b)} opener ${g.openerIndex}`);
   }
 }
+
+test('rafa rafa rounding table', () => {
+  for (const [n, want] of [[4, 0], [5, 0], [6, 10], [14, 10], [15, 10], [16, 20], [24, 20], [25, 20], [26, 30], [37, 40], [48, 50], [54, 50], [56, 60]])
+    assert.equal(E.rafa(n), want, `${n}`);
+});
+
+test('2v2 counting methods and targets', () => {
+  const hands = [['6-6'], ['5-5', '1-0'], ['2-3'], ['4-4']]; // seat 0 goes out; partner 5, opponents 11 + 8
+  for (const [count2v2, raw, counted] of [['losing_team', 19, [1, 3]], ['exclude_winner', 24, [1, 2, 3]]] as const) {
+    for (const system of ['points', 'rafa'] as const) {
+      const g = rig('2v2', hands as unknown as string[][], [], { count2v2, system });
+      E.play(g, 0, '6-6', 'right');
+      assert.equal(g.result!.raw, raw);
+      assert.deepEqual(g.result!.counted, counted);
+      assert.equal(g.result!.points, system === 'rafa' ? E.rafa(raw) : raw);
+      assert.equal(g.history.length, 1);
+    }
+  }
+  for (const t of [101, 151, 201]) assert.equal(E.sanitizeRules({ system: 'points', targetScore: t }).targetScore, t);
+  for (const t of [100, 150, 200]) assert.equal(E.sanitizeRules({ system: 'rafa', targetScore: t }).targetScore, t);
+  assert.equal(E.sanitizeRules({ system: 'rafa', targetScore: 101 }).targetScore, 100);
+});

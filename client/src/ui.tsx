@@ -18,7 +18,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose(): 
 
 export function AudioSettings() {
   const [, force] = useState(0);
-  const rows = [['master', 'الصوت العام'], ['sfx', 'صوت البلاط'], ['voice', 'النداء (دومنة!)'], ['ambience', 'دوشة القهوة'], ['music', 'المزيكا']] as const;
+  const rows = [['master', 'الصوت العام'], ['sfx', 'صوت البلاط'], ['voice', 'النداء (دومنة!)'], ['waiter', 'القهوجي والكوبايات'], ['ambience', 'دوشة القهوة'], ['music', 'المزيكا']] as const;
   const change = () => { unlock(); applyVolumes(); force((x) => x + 1); };
   return (
     <div className="stack">

@@ -1,9 +1,10 @@
 export const MODES = { '1v1': '١ ضد ١', '2v2': '٢ ضد ٢', '1v1v1': '١ ضد ١ ضد ١' } as const;
 export const CAFE_NAMES = {
-  shams: { name: 'قهوة شمس', hint: 'بلدي، شاي في الخمسينة ودوشة الشارع' },
-  ahmedy: { name: 'الأحمدي', hint: 'مودرن وهادية ونضيفة' },
-  khediwy: { name: 'الخديوي', hint: 'على الطراز القديم وأنتيكات' },
+  shams: { name: 'قهوة شمس', hint: 'جنينة بلدي صغيرة وكراسي حمرا' },
+  ahmedy: { name: 'الأحمدي', hint: 'مودرن وهادية وترابيزة جوخ كحلي' },
+  khediwy: { name: 'الخديوي', hint: 'جنينة واسعة بترابيزات بيضا' },
 } as const;
+export const LIGHTS = { asri: 'قعدة عصاري', sahranin: 'قعدة سهرانين' } as const;
 
 export const ERRORS: Record<string, string> = {
   no_such_room: 'مفيش روم بالكود ده', room_full: 'الترابيزة كاملة، ادخل اتفرج', match_in_progress: 'اللعب شغال دلوقتي',
@@ -13,6 +14,7 @@ export const ERRORS: Record<string, string> = {
   slow_down: 'براحة شوية', username_taken: 'الاسم ده متاخد', username_short: 'اسم المستخدم ٣ حروف على الأقل',
   password_short: 'الباسورد ٨ حروف على الأقل', bad_login: 'الاسم أو الباسورد غلط', requests_disabled: 'طلب رؤية البلاط مقفول في الروم دي',
   already_requested: 'طلبت خلاص', no_such_player: 'مفيش حد بالكود ده', not_online: 'صاحبك مش أونلاين',
-  timeout: 'النت بطيء، جرب تاني', already_registered: 'الحساب متسجل خلاص',
+  timeout: 'النت بطيء، جرب تاني',
+  already_shuffling: 'حد سبقك وبيسيّق', ordering_closed: 'القهوجي مشي', already_ordered: 'طلبك اتسجل خلاص', already_registered: 'الحساب متسجل خلاص',
 };
 export const say = (e?: string) => ERRORS[e ?? ''] ?? 'حصلت مشكلة، جرب تاني';

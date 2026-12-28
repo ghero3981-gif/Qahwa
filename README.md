@@ -1,6 +1,7 @@
 # قهوة ماشي · QAHWT MASHI
 
-Real-time Egyptian domino in the browser: 1v1, 2v2 and 1v1v1, with spectators.
+Real-time Egyptian domino in the browser: 1v1, 2v2 and 1v1v1, with spectators. Three coffeehouses, two lighting modes,
+synchronised shuffling, point-by-point or rafa rafa scoring, and a waiter.
 
 ## Run it
 
@@ -50,9 +51,16 @@ npm run build && python3 tests/e2e.py # browser test, needs Python Playwright + 
 
 ## House rules
 
-Set per room. Defaults: match to 101; highest double opens the first round (any tile may be played);
-the winner opens the next; the winner takes the sum of the losers' pips; a blocked 2v2 round goes to
-the team with the lower total; a tie scores nothing. All hands are shown when a round ends.
+Set per room. Point by point plays to 101/151/201, rafa rafa to 100/150/200 (or a single round). Rafa rafa rounds
+each round's total (last digit 0-5 down, 6-9 up). In 2v2 choose between counting the losing team only, or everyone
+except the player who went out; a blocked round always counts the losing team only. Highest double opens the first
+round; the winner opens the next. All hands are shown when a round ends.
+
+## Waiter timing
+
+Arrives 60 s after a deal, returns 120 s after the orders are in, collects cups 120 s after delivery. He waits for
+every connected player to answer (disconnected ones are skipped after 60 s). For testing, shorten with
+`WAITER_ARRIVE_MS`, `WAITER_DELIVER_MS`, `WAITER_COLLECT_MS`, `SHUFFLE_MS`.
 
 ## Security model
 

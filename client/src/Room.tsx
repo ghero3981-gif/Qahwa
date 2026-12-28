@@ -5,7 +5,8 @@ import { req, storage } from './net.ts';
 import { TableScene, type HandMode, type Label } from './three/TableScene.ts';
 import { AudioSettings, Modal } from './ui.tsx';
 import { useFriends } from './Home.tsx';
-import { CAFE_NAMES, MODES, say } from './text.ts';
+import { CAFE_NAMES, LIGHTS, MODES, say } from './text.ts';
+import { DRINKS, MENU, WAITER_LINE, WALK_MS } from '../../shared/menu.ts';
 import { sfx, startAmbience, voice } from './audio.ts';
 
 const EMOJIS = ['😂', '😎', '🔥', '👏', '😡', '😭', '🤔', '☕', '💪', '🙈', '👀', '❤️'];
@@ -29,7 +30,9 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
   const g = view.game;
   const you = view.you;
   const spectator = you.seat === null;
-  const inLobby = !g;
+  const shuffle = view.shuffle;
+  const inLobby = !g && !shuffle;
+  const waiter = view.waiter;
 
   const act = useCallback(async (ev: string, data: object = {}) => {
     if (latest.current.busy) return;
@@ -91,6 +94,14 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
     } else if (g!.turn === you.seat && a.seat !== you.seat) { sfx('turn'); voice('dorak'); }
   }, [g, view, you.seat]);
 
+  // the waiter greets once when he reaches the table
+  const greeted = useRef(0);
+  useEffect(() => {
+    if (waiter?.phase !== 'ordering' || greeted.current === waiter.id) return;
+    greeted.current = waiter.id;
+    voice(`waiter-${view.settings.cafe}`);
+  }, [waiter?.id, waiter?.phase, view.settings.cafe]);
+
   const chooseHand = (m: HandMode) => { setHandMode(m); storage.set('qm.hand', m); sfx('slide'); };
   const rotate = () => { if (!selected) return; const n = new Set(flipped); n.has(selected) ? n.delete(selected) : n.add(selected); setFlipped(n); sfx('rotate'); };
   const invite = async () => {
@@ -107,7 +118,10 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
     ? view.seats.filter((_, i) => i % 2 === side).map((s) => s?.name ?? '—').join(' و ')
     : view.seats[side]?.name ?? '—';
   const full = view.seats.every(Boolean);
-  const playingNow = !!g && !g.result?.matchOver;
+  const playingNow = !!shuffle || (!!g && !g.result?.matchOver);
+  const shuffler = shuffle?.seat != null ? view.seats[shuffle.seat] : null;
+  const orderText = (seat: number) => (waiter && (waiter.phase === 'ordering' || waiter.phase === 'coming')
+    ? { pending: '⏳ لسه مطلبش', ordered: '✅ طلب', none: '🚫 مش عايز' }[waiter.status[seat]] : null);
   const unread = panel === 'chat' ? 0 : Math.max(0, chats.length - seen);
 
   return (
@@ -116,7 +130,7 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
 
       <header className="bar">
         <button className="icon" aria-label="اخرج من الروم" onClick={() => { if (spectator || !playingNow || confirm('لو خرجت العشرة هتتلغي. متأكد؟')) void act('room:leave'); }}>🚪</button>
-        <div className="title"><b>{view.settings.name}</b><small>{CAFE_NAMES[view.settings.cafe].name} · {MODES[view.settings.mode]} · <span dir="ltr">{view.code}</span>{spectator ? ' · بتتفرج' : ''}</small></div>
+        <div className="title"><b>{view.settings.name}</b><small>{CAFE_NAMES[view.settings.cafe].name} · {LIGHTS[view.settings.lighting]} · {MODES[view.settings.mode]} · <span dir="ltr">{view.code}</span>{spectator ? ' · بتتفرج' : ''}</small></div>
         <span className={connected ? 'dot on' : 'dot'} title={connected ? 'متصل' : 'مفصول'} />
         <button className="icon" aria-label="الناس" onClick={() => setPanel(panel === 'people' ? null : 'people')}>👥{view.spectators.length > 0 && <em>{view.spectators.length}</em>}</button>
         <button className="icon" aria-label="الشات" onClick={() => setPanel(panel === 'chat' ? null : 'chat')}>💬{unread > 0 && <em>{unread}</em>}</button>
@@ -126,18 +140,21 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
       {g && (
         <div className="scores">
           {g.scores.map((s, i) => <span key={i} className={you.seat !== null && sideOf(view.settings.mode, you.seat) === i ? 'mine' : ''}>{view.settings.mode === '2v2' ? `فريق ${i + 1}: ` : ''}{sideName(i)} <b>{s}</b></span>)}
-          {g.boneyard > 0 && <span>المسحب <b>{g.boneyard}</b></span>}
+          {!shuffle && g.boneyard > 0 && <span>المسحب <b>{g.boneyard}</b></span>}
+          <span>{view.settings.rules.system === 'rafa' ? 'رفع رفع' : 'نقطة بنقطة'}{view.settings.rules.targetScore ? ` على ${view.settings.rules.targetScore}` : ''}</span>
         </div>
       )}
 
       {!inLobby && labels.map((l) => {
         const s = view.seats[l.seat];
         if (!s) return null;
+        const order = orderText(l.seat);
         const shown = you.revealed.some((r) => r.seat === l.seat);
         return (
-          <div key={l.seat} className={`plate${g!.turn === l.seat && !g!.result ? ' turn' : ''}`} style={{ left: l.x, top: l.y }}>
+          <div key={l.seat} className={`plate${!!g && !shuffle && g.turn === l.seat && !g.result ? ' turn' : ''}`} style={{ left: l.x, top: l.y }}>
             <span>{s.avatar} <b>{s.name}</b> <i className={s.online ? 'dot on' : 'dot'} /></span>
-            <small>{s.tiles} بلاطة{view.settings.mode === '2v2' ? ` · فريق ${(l.seat % 2) + 1}` : ''}</small>
+            <small>{shuffle ? '' : `${s.tiles} بلاطة`}{view.settings.mode === '2v2' ? ` · فريق ${(l.seat % 2) + 1}` : ''}</small>
+            {order && <small>{order}</small>}
             {spectator && view.settings.allowTileRequests && playingNow && (
               shown ? <small>👁 شايف بلاطه</small>
                 : you.requested.includes(l.seat) ? <small>مستني رده…</small>
@@ -187,7 +204,20 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
         </section>
       )}
 
-      {!spectator && g && !g.result && (
+      {shuffle && (
+        <div className="shuffle">
+          {shuffle.state === 'waiting' ? (
+            spectator ? <p>مستنيين حد من اللعيبة يسيّق…</p>
+              : <button className="primary" onClick={() => act('game:shuffle', { id: shuffle.id })}>سيّق البلاطات</button>
+          ) : (
+            <p><span className="avatar">{shuffler?.avatar}</span> <b>{shuffler?.name ?? ''}</b> بيسيّق البلاط…</p>
+          )}
+        </div>
+      )}
+
+      {waiter && <WaiterPanel key={waiter.id} view={view} act={act} />}
+
+      {!spectator && g && !shuffle && !g.result && (
         <footer className="actions" ref={bar}>
           <p className={myTurn ? 'status mine' : 'status'} aria-live="polite">
             {!myTurn ? `دور ${view.seats[g.turn]?.name ?? ''}${view.seats[g.turn]?.online ? '' : ' (النت فصل، مستنيينه)'}`
@@ -216,11 +246,18 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
 
       {banner && <div className={banner.domina ? 'banner domina' : 'banner'} role="status">{banner.title}</div>}
 
-      {g?.result && showScore && (
+      {g?.result && !shuffle && showScore && (
         <div className="scorecard">
           <h2>{g.result.winnerSide === null ? 'تعادل، محدش خد نقط' : `${g.result.matchOver ? 'مبروك العشرة' : 'الدور لـ'} ${sideName(g.result.winnerSide)}`}</h2>
-          {g.result.winnerSide !== null && <p>+{g.result.points} نقطة</p>}
-          <ul>{view.seats.map((s, i) => <li key={i}><span>{s?.name ?? '—'}</span><span dir="ltr">{g.result!.hands[i].map((t) => `${t.a}|${t.b}`).join('  ') || '✓'}</span><b>{g.result!.pips[i]}</b></li>)}</ul>
+          {g.result.winnerSide !== null && (
+            <p>+<b>{g.result.points}</b> نقطة{view.settings.rules.system === 'rafa' ? ` (الحقيقي ${g.result.raw})` : ''}
+              <small>المحسوب: بلاط {g.result.counted.map((i) => view.seats[i]?.name).join(' + ')}</small></p>
+          )}
+          <ul>{view.seats.map((s, i) => <li key={i}><span>{s?.name ?? '—'}</span><span dir="ltr">{g.result!.hands[i].map((t) => `${t.a}|${t.b}`).join('  ') || '✓'}</span><b className={g.result!.counted.includes(i) ? 'counted' : 'skipped'}>{g.result!.pips[i]}</b></li>)}</ul>
+          <details><summary>سجل الأدوار ({g.history.length})</summary>
+            <table><thead><tr><th>الدور</th><th>الكسبان</th><th>الحقيقي</th><th>المحسوب</th><th>المجموع</th></tr></thead>
+              <tbody>{g.history.map((h) => <tr key={h.round}><td>{h.round}</td><td>{h.winnerSide === null ? 'تعادل' : sideName(h.winnerSide)}</td><td>{h.raw}</td><td>{h.points}</td><td dir="ltr">{h.totals.join(' - ')}</td></tr>)}</tbody></table>
+          </details>
           <div className="row">
             <button onClick={() => setShowScore(false)}>شوف الترابيزة</button>
             {!spectator && !g.result.matchOver && <button className="primary" onClick={() => act('game:next', { version: g.version })}>الدور اللي بعده</button>}
@@ -228,7 +265,7 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
           </div>
         </div>
       )}
-      {g?.result && !showScore && !banner && <button className="reopen primary" onClick={() => setShowScore(true)}>الحساب</button>}
+      {g?.result && !shuffle && !showScore && !banner && <button className="reopen primary" onClick={() => setShowScore(true)}>الحساب</button>}
 
       {panel === 'chat' && <Chat chats={chats} spectator={spectator} onClose={() => setPanel(null)} act={act} />}
       {panel === 'audio' && <Modal title="الصوت" onClose={() => setPanel(null)}><AudioSettings /></Modal>}
@@ -269,5 +306,42 @@ function People({ view, onClose, act, invite, toast }: { view: RoomView; onClose
       <ul className="list">{data.friends.filter((f) => f.online).map((f) => <li key={f.id}><span>{f.avatar} {f.name}</span><button onClick={() => { act('friends:invite', { id: f.id }); toast('الدعوة اتبعتت'); }}>اعزم</button></li>)}</ul>
       <button onClick={invite}>ابعت لينك الروم</button>
     </aside>
+  );
+}
+
+function WaiterPanel({ view, act }: { view: RoomView; act(ev: string, d: object): void }) {
+  const w = view.waiter!;
+  const [choice, setChoice] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);            // never pops over the tiles by itself
+  const [note, setNote] = useState(true);
+  const seat = view.you.seat;
+  useEffect(() => { setNote(true); const t = setTimeout(() => setNote(false), WALK_MS + 2000); return () => clearTimeout(t); }, [w.phase]);
+  const ordering = w.phase === 'ordering';
+  const pending = seat !== null && w.status[seat] === 'pending';
+  const list = w.drinks.map((d) => `${view.seats[d.seat]?.name}: ${DRINKS[d.drink]}`).join(' · ');
+  return (
+    <>
+      {ordering && <div className="bubble" role="status">🤵 «{WAITER_LINE}»</div>}
+      {note && w.phase === 'leaving' && <div className="bubble">الطلبات اتاخدت{list ? ` · ${list}` : ''}</div>}
+      {note && w.phase === 'serving' && <div className="bubble">المشاريب وصلت · {list}</div>}
+      {note && w.phase === 'collecting' && <div className="bubble">القهوجي بيلم الكوبايات</div>}
+      {ordering && pending && open && (
+        <div className="menu" role="dialog" aria-label="المنيو">
+          <header><h3>المنيو</h3><button className="small" onClick={() => setOpen(false)}>بعدين</button></header>
+          {MENU.map((group) => (
+            <div key={group.title}>
+              <h4>{group.title}</h4>
+              <div className="drinks">{group.items.map(([id, name]) => <button key={id} aria-pressed={choice === id} onClick={() => setChoice(id)}>{name}</button>)}</div>
+            </div>
+          ))}
+          <div className="row">
+            <button className="primary" disabled={!choice} onClick={() => act('waiter:order', { id: w.id, drink: choice })}>أكّد الطلب</button>
+            <button onClick={() => act('waiter:order', { id: w.id, drink: null })}>مش عايز حاجة</button>
+          </div>
+        </div>
+      )}
+      {ordering && pending && !open && <button className="reopen-menu primary" onClick={() => setOpen(true)}>☕ اطلب مشروبك</button>}
+      {ordering && seat !== null && !pending && <div className="ordered">{w.mine ? `طلبك: ${DRINKS[w.mine]}` : 'مش عايز حاجة'}</div>}
+    </>
   );
 }

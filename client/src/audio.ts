@@ -2,15 +2,15 @@
 // Voice lines are real recordings only: drop files into client/public/voice/. No robot voice is ever used.
 import type { Cafe } from '../../shared/protocol.ts';
 
-export interface Volumes { master: number; sfx: number; voice: number; ambience: number; music: number; muted: boolean }
-const DEFAULTS: Volumes = { master: 0.8, sfx: 0.9, voice: 1, ambience: 0.5, music: 0, muted: false };
+export interface Volumes { master: number; sfx: number; voice: number; ambience: number; music: number; waiter: number; muted: boolean }
+const DEFAULTS: Volumes = { master: 0.8, sfx: 0.9, voice: 1, ambience: 0.5, music: 0, waiter: 0.8, muted: false };
 
 export const volumes: Volumes = (() => {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('qm.vol') ?? '{}') }; } catch { return { ...DEFAULTS }; }
 })();
 
 let ctx: AudioContext | null = null;
-let bus: Record<'master' | 'sfx' | 'voice' | 'ambience' | 'music', GainNode>;
+let bus: Record<'master' | 'sfx' | 'voice' | 'ambience' | 'music' | 'waiter', GainNode>;
 let noiseBuf: AudioBuffer;
 /** Names of the sounds requested, so tests can check what was triggered. */
 export const played: string[] = [];
@@ -19,7 +19,7 @@ export function applyVolumes() {
   try { localStorage.setItem('qm.vol', JSON.stringify(volumes)); } catch { /* private window */ }
   if (!ctx) return;
   bus.master.gain.value = volumes.muted ? 0 : volumes.master;
-  for (const k of ['sfx', 'voice', 'ambience', 'music'] as const) bus[k].gain.value = volumes[k];
+  for (const k of ['sfx', 'voice', 'ambience', 'music', 'waiter'] as const) bus[k].gain.value = volumes[k];
 }
 
 /** Browsers only allow audio after a tap. */
@@ -27,9 +27,9 @@ export function unlock() {
   if (!ctx) {
     ctx = new AudioContext();
     const g = () => ctx!.createGain();
-    bus = { master: g(), sfx: g(), voice: g(), ambience: g(), music: g() };
+    bus = { master: g(), sfx: g(), voice: g(), ambience: g(), music: g(), waiter: g() };
     bus.master.connect(ctx.destination);
-    for (const k of ['sfx', 'voice', 'ambience', 'music'] as const) bus[k].connect(bus.master);
+    for (const k of ['sfx', 'voice', 'ambience', 'music', 'waiter'] as const) bus[k].connect(bus.master);
     noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
     const d = noiseBuf.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
@@ -82,6 +82,11 @@ const SFX = {
   lose: () => [392, 370, 311].forEach((f, i) => tone(f, i * 0.2, 0.4, 0.22, 'triangle')),
   invite: () => { for (const at of [0, 0.22]) { tone(1320, at, 0.12, 0.2); tone(1760, at + 0.06, 0.14, 0.2); } },
   turn: () => tone(880, 0, 0.18, 0.18),
+  shuffle: () => { for (let i = 0; i < 4; i++) knock(i * 0.04 + Math.random() * 0.02, 0.08 + Math.random() * 0.1, 260 + Math.random() * 200); noise(0, 0.18, 0.12, 1300, 0.8); },
+  step: () => { noise(0, 0.07, 0.3, 260, 1, 'lowpass', bus.waiter); tone(90, 0, 0.06, 0.14, 'sine', bus.waiter); },
+  serve: () => { tone(2100, 0, 0.14, 0.14, 'sine', bus.waiter); tone(3150, 0.015, 0.1, 0.08, 'sine', bus.waiter); noise(0, 0.05, 0.25, 900, 1, 'bandpass', bus.waiter); },
+  sip: () => { noise(0, 0.32, 0.12, 2400, 3, 'bandpass', bus.waiter); noise(0.12, 0.2, 0.09, 3400, 4, 'bandpass', bus.waiter); },
+  collect: () => { tone(2500, 0, 0.1, 0.12, 'sine', bus.waiter); tone(1900, 0.07, 0.12, 0.1, 'sine', bus.waiter); },
 };
 export type Sfx = keyof typeof SFX;
 
@@ -90,7 +95,7 @@ export function sfx(name: Sfx) {
   if (ctx?.state === 'running') SFX[name]();
 }
 
-export type Voice = 'domina' | 'dorak' | 'afalet' | 'mabrook' | 'yalla';
+export type Voice = 'domina' | 'dorak' | 'afalet' | 'mabrook' | 'yalla' | `waiter-${Cafe}`;
 const voiceCache = new Map<Voice, Promise<AudioBuffer | null>>();
 export function voice(name: Voice) {
   played.push(`voice:${name}`);
@@ -103,7 +108,7 @@ export function voice(name: Voice) {
   void voiceCache.get(name)!.then((buf) => {
     if (!buf) return;
     const s = ctx!.createBufferSource();
-    s.buffer = buf; s.connect(bus.voice); s.start();
+    s.buffer = buf; s.connect(name.startsWith('waiter') ? bus.waiter : bus.voice); s.start();
   });
 }
 

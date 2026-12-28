@@ -7,6 +7,13 @@ import { Server, type Socket } from 'socket.io';
 import * as E from '../shared/engine.ts';
 import type { Cafe, ChatMsg, Friend, GameView, Profile, RoomSettings, RoomSummary, RoomView } from '../shared/protocol.ts';
 import { createStore, type User } from './store.ts';
+import { DRINKS, WALK_MS, HANDLE_MS } from '../shared/menu.ts';
+import type { ShuffleView, WaiterPhase } from '../shared/protocol.ts';
+
+export interface Timing { shuffle: number; arrive: number; walk: number; handle: number; deliver: number; collect: number; offlineSkip: number }
+export const TIMING: Timing = { shuffle: 4500, arrive: 60_000, walk: WALK_MS, handle: HANDLE_MS, deliver: 120_000, collect: 120_000, offlineSkip: 60_000 };
+
+interface Waiter { id: number; phase: 'scheduled' | WaiterPhase; since: number; orders: Record<string, string | null> }
 
 interface Room {
   code: string; settings: RoomSettings; hostId: string;
@@ -18,6 +25,8 @@ interface Room {
   requests: { spectator: string; player: string }[];
   grants: { spectator: string; player: string }[];
   chat: ChatMsg[];
+  shuffle: (Omit<ShuffleView, 'seat'> & { by: string | null }) | null;
+  waiter: Waiter | null;
   touched: number;
 }
 
@@ -35,10 +44,22 @@ const hashPass = (pw: string, salt = randomBytes(16).toString('hex')) =>
 class Refuse extends Error {}
 const need: (c: unknown, msg: string) => asserts c = (c, msg) => { if (!c) throw new Refuse(msg); };
 
-export async function startServer(opts: { port: number; idleRoomMs?: number }) {
+export async function startServer(opts: { port: number; idleRoomMs?: number; timing?: Partial<Timing> }) {
+  const T: Timing = { ...TIMING, ...opts.timing };
   const store = await createStore();
   const users = new Map((await store.loadUsers()).map((u) => [u.id, u]));
-  const rooms = new Map((await store.loadRooms() as Room[]).map((r) => [r.code, { ...r, touched: Date.now() }]));
+  // rooms saved by an earlier version get the new fields filled in
+  const upgrade = (r: Room): Room => {
+    r.settings.lighting ??= 'asri';
+    r.settings.rules = E.sanitizeRules(r.settings.rules);
+    if (r.game) { r.game.rules = E.sanitizeRules(r.game.rules); r.game.history ??= []; }
+    r.shuffle ??= null;
+    r.waiter ??= null;
+    r.touched = Date.now();
+    return r;
+  };
+  const rooms = new Map((await store.loadRooms() as Room[]).map((r) => [r.code, upgrade(r)]));
+  const offlineAt = new Map<string, number>();
 
   const app = express();
   app.disable('x-powered-by');
@@ -65,7 +86,19 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
   const profile = (u: User): Profile => ({
     id: u.id, name: u.name, avatar: u.avatar, friendCode: u.friendCode, registered: !!u.username, stats: u.stats,
   });
-  const playing = (r: Room) => !!r.game && !r.game.result?.matchOver;
+  const playing = (r: Room) => !!r.shuffle || (!!r.game && !r.game.result?.matchOver);
+
+  function waiterView(r: Room, userId: string): RoomView['waiter'] {
+    const w = r.waiter;
+    if (!w || w.phase === 'scheduled') return null;
+    const open = w.phase === 'coming' || w.phase === 'ordering';
+    return {
+      id: w.id, phase: w.phase, since: w.since,
+      status: r.seats.map((id) => (!id || !(id in w.orders) ? 'pending' : w.orders[id] ? 'ordered' : 'none')),
+      mine: w.orders[userId] ?? null,
+      drinks: open ? [] : r.seats.flatMap((id, seat) => (id && w.orders[id] ? [{ seat, drink: w.orders[id]! }] : [])),
+    };
+  }
 
   function view(r: Room, userId: string): RoomView {
     const g = r.game;
@@ -78,8 +111,14 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       spectators: r.spectators.map(who),
       game: g ? {
         round: g.round, chain: g.chain, openerIndex: g.openerIndex, turn: g.turn, scores: g.scores,
-        boneyard: g.boneyard.length, version: g.version, result: g.result, carry: g.carry, lastAction: r.lastAction,
+        history: g.history, boneyard: g.boneyard.length, version: g.version, result: g.result, carry: g.carry, lastAction: r.lastAction,
       } : null,
+      shuffle: r.shuffle ? {
+        id: r.shuffle.id, state: r.shuffle.state, startAt: r.shuffle.startAt, until: r.shuffle.until,
+        seat: r.shuffle.by ? r.seats.indexOf(r.shuffle.by) : null,
+      } : null,
+      waiter: waiterView(r, userId),
+      now: Date.now(),
       you: {
         userId, seat: seat >= 0 ? seat : null,
         hand: g && seat >= 0 ? g.hands[seat] : [],
@@ -118,7 +157,8 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
     if (seat >= 0) {
       r.seats[seat] = null;
       // a player who walks out ends the match for everyone
-      if (r.game) { r.game = null; r.lastAction = null; r.grants = []; r.requests = []; io.to(r.code).emit('notice', 'match_abandoned'); }
+      if (playing(r)) io.to(r.code).emit('notice', 'match_abandoned');
+      r.game = null; r.shuffle = null; r.waiter = null; r.lastAction = null; r.grants = []; r.requests = [];
     }
     r.spectators = r.spectators.filter((x) => x !== id);
     dropViewing(r, id);
@@ -141,7 +181,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       r.spectators = r.spectators.filter((x) => x !== userId);
       dropViewing(r, userId);
       r.seats[seat] = userId;
-      if (r.game) { r.game = null; r.lastAction = null; }
+      r.game = null; r.lastAction = null; r.waiter = null;
     } else if (!r.spectators.includes(userId)) {
       need(r.settings.allowSpectators, 'no_spectators');
       need(r.spectators.length < r.settings.maxSpectators, 'spectators_full');
@@ -162,7 +202,8 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
     while (rooms.has(c)) c = code(6);
     const settings: RoomSettings = {
       name: clean(s.name, 30) || `ترابيزة ${users.get(userId)!.name}`,
-      mode: s.mode, cafe: CAFES.includes(s.cafe!) ? s.cafe! : 'shams', isPublic: s.isPublic !== false,
+      mode: s.mode, cafe: CAFES.includes(s.cafe!) ? s.cafe! : 'shams',
+      lighting: s.lighting === 'sahranin' ? 'sahranin' : 'asri', isPublic: s.isPublic !== false,
       allowSpectators: s.allowSpectators !== false,
       maxSpectators: Math.min(50, Math.max(0, Math.floor(Number(s.maxSpectators ?? 10)) || 0)),
       allowTileRequests: s.allowTileRequests !== false,
@@ -170,7 +211,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
     };
     const r: Room = {
       code: c, settings, hostId: userId, seats: new Array(E.seatCount(settings.mode)).fill(null),
-      spectators: [], game: null, lastAction: null, actionSeq: 0, requests: [], grants: [], chat: [], touched: Date.now(),
+      spectators: [], game: null, lastAction: null, actionSeq: 0, requests: [], grants: [], chat: [], shuffle: null, waiter: null, touched: Date.now(),
     };
     rooms.set(c, r);
     return r;
@@ -207,6 +248,53 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
     sync(r);
   };
 
+  // ---- shuffle and waiter: everything runs off server timestamps, so restarts resume correctly ----
+  const askForShuffle = (r: Room) => { r.shuffle = { id: ++r.actionSeq, state: 'waiting', by: null, startAt: 0, until: 0 }; };
+
+  /** The deal happens here, from the server's own random source. The shuffle animation has no input into it. */
+  function dealRound(r: Room) {
+    r.shuffle = null;
+    if (r.game) E.nextRound(r.game, rand);
+    else r.game = E.newGame(r.settings.mode, r.settings.rules, rand);
+    r.lastAction = { n: ++r.actionSeq, type: 'start', seat: r.game.turn };
+    r.waiter ??= { id: ++r.actionSeq, phase: 'scheduled', since: Date.now(), orders: {} };
+  }
+
+  function advanceWaiter(r: Room, now: number): boolean {
+    const w = r.waiter;
+    if (!w) return false;
+    const to = (phase: Waiter['phase'], since: number) => { w.phase = phase; w.since = since; return true; };
+    const age = now - w.since;
+    const anyDrink = Object.values(w.orders).some(Boolean);
+    switch (w.phase) {
+      case 'scheduled': return age >= T.arrive && to('coming', w.since + T.arrive);
+      case 'coming': return age >= T.walk && to('ordering', w.since + T.walk);
+      case 'ordering': {
+        const done = r.seats.every((id) => !id || id in w.orders
+          || (!online(id) && now - (offlineAt.get(id) ?? now) >= T.offlineSkip));
+        return done && Object.keys(w.orders).length > 0 && to('leaving', now);
+      }
+      case 'leaving':
+        if (!anyDrink) { if (age < T.walk) return false; r.waiter = null; return true; }
+        return age >= T.deliver && to('serving', w.since + T.deliver);
+      case 'serving': return age >= T.walk + T.handle && to('drinking', w.since + T.walk + T.handle);
+      case 'drinking': return age >= T.collect && to('collecting', w.since + T.collect);
+      case 'collecting':
+        if (age < 2 * T.walk + T.handle) return false;     // walk in, pick up, walk away
+        r.waiter = null; return true;
+    }
+  }
+
+  const ticker = setInterval(() => {
+    const now = Date.now();
+    for (const r of rooms.values()) {
+      let changed = false;
+      if (r.shuffle?.state === 'animating' && now >= r.shuffle.until) { dealRound(r); changed = true; }
+      if (advanceWaiter(r, now)) changed = true;
+      if (changed) sync(r);
+    }
+  }, Math.max(20, Math.min(200, T.walk / 4)));
+
   // ---- connections -------------------------------------------------------
   const attempts = new Map<string, { n: number; at: number }>();
   const limited = (key: string, max: number, ms: number) => {
@@ -242,6 +330,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       me = u;
       if (!socketsOf.has(u.id)) socketsOf.set(u.id, new Set());
       socketsOf.get(u.id)!.add(socket);
+      offlineAt.delete(u.id);
       const r = roomOf(u.id);
       if (r) {
         socket.join(r.code);
@@ -256,6 +345,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       me = null;
       if (online(id)) return;
       socketsOf.delete(id);
+      offlineAt.set(id, Date.now());
       const r = roomOf(id);
       if (r) { if (r.spectators.includes(id)) dropViewing(r, id); sync(r); }
     };
@@ -353,7 +443,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       need(!playing(r), 'match_in_progress');
       const from = r.seats.indexOf(me!.id);
       need(from >= 0 && Number.isInteger(seat) && seat >= 0 && seat < r.seats.length && r.seats[seat] === null, 'seat_taken');
-      r.seats[seat] = me!.id; r.seats[from] = null; r.game = null; sync(r);
+      r.seats[seat] = me!.id; r.seats[from] = null; r.game = null; r.waiter = null; sync(r);
     });
     on('room:kick', ({ userId }) => {
       const r = myRoom();
@@ -374,17 +464,37 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
       need(r.hostId === me!.id, 'host_only');
       need(!playing(r), 'match_in_progress');
       need(r.seats.every((id) => id && online(id)), 'waiting_for_players');
-      r.game = E.newGame(r.settings.mode, r.settings.rules, rand);
-      r.grants = []; r.requests = [];
-      r.lastAction = { n: ++r.actionSeq, type: 'start', seat: r.game.turn };
+      r.game = null; r.lastAction = null; r.grants = []; r.requests = [];
+      askForShuffle(r);
       sync(r);
     });
     on('game:next', ({ version }) => {
       const r = myRoom(); seatOf(r);
       const g = fresh(r, version);
+      need(!r.shuffle, 'stale');
+      need(g.result, 'round_not_over');
+      need(!g.result.matchOver, 'match_over');
       need(r.seats.every(Boolean), 'waiting_for_players');
-      E.nextRound(g, rand);
-      r.lastAction = { n: ++r.actionSeq, type: 'start', seat: g.turn };
+      askForShuffle(r);
+      sync(r);
+    });
+    on('game:shuffle', ({ id }) => {
+      const r = myRoom(); seatOf(r);
+      // check and claim in one synchronous step: only the first request can win
+      need(r.shuffle && r.shuffle.id === id, 'stale');
+      need(r.shuffle.state === 'waiting', 'already_shuffling');
+      const now = Date.now();
+      Object.assign(r.shuffle, { state: 'animating', by: me!.id, startAt: now, until: now + T.shuffle });
+      sync(r);
+    });
+    on('waiter:order', ({ id, drink }) => {
+      const r = myRoom(); seatOf(r);                        // spectators stop here
+      const w = r.waiter;
+      need(w && w.id === id && w.phase === 'ordering', 'ordering_closed');
+      need(drink === null || (typeof drink === 'string' && Object.hasOwn(DRINKS, drink)), 'bad_request');
+      need(!(me!.id in w.orders), 'already_ordered');
+      w.orders[me!.id] = drink;
+      advanceWaiter(r, Date.now());
       sync(r);
     });
     on('game:play', ({ tileId, end, raz3, version }) => {
@@ -497,6 +607,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number }) {
     rooms,
     close: async () => {
       clearInterval(sweeper);
+      clearInterval(ticker);
       io.disconnectSockets(true);
       await new Promise<void>((res) => io.close(() => res()));
       await store.close();
