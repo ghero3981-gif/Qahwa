@@ -51,10 +51,22 @@ npm run build && python3 tests/e2e.py # browser test, needs Python Playwright + 
 
 ## House rules
 
-Set per room. Point by point plays to 101/151/201, rafa rafa to 100/150/200 (or a single round). Rafa rafa rounds
+Set per room. Scoring is in بنط: plain بنط plays to 101/151/201, رفع to 100/150/200 (or a single round). رفع rounds
 each round's total (last digit 0-5 down, 6-9 up). In 2v2 choose between counting the losing team only, or everyone
-except the player who went out; a blocked round always counts the losing team only. Highest double opens the first
-round; the winner opens the next. All hands are shown when a round ends.
+except the player who went out; a blocked round always counts the losing team only. A blocked 2v2 round is won by the
+team holding the single lowest hand; equal lowest hands score nothing and the next round starts. Highest double opens
+the first round; the winner opens the next. All hands are shown when a round ends.
+
+1v1 drawing: the pile sits at the right of the table. On the round's first draw the player may look at the two end
+tiles (top and bottom) and take one; that side is then fixed for both players. The round stops as soon as neither
+player can move and no tile left in the pile could be played.
+
+## فورة and the spectator vote
+
+A فورة is one completed round with the same line-up, counted across matches; a new line-up starts again at 1. After
+each فورة with a winner, the spectators present may vote: remove one losing player, both, or keep watching. It closes
+when all of them have voted (a spectator offline for 60 s is dropped); any tie keeps everyone. Removing a player ends
+the current match (scores are kept in the room's log), and the removed player cannot sit again for 30 s.
 
 ## Waiter timing
 

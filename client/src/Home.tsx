@@ -106,13 +106,13 @@ function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; 
           ))}
         </div>
         <div className="segmented" aria-label="نظام الحساب">
-          {([['points', 'نقطة بنقطة'], ['rafa', 'رفع رفع']] as const).map(([v, t]) => (
+          {([['points', 'بنط'], ['rafa', 'رفع']] as const).map(([v, t]) => (
             <button type="button" key={v} aria-pressed={rules.system === v} onClick={() => setRules({ ...rules, system: v, targetScore: TARGETS[v][0] })}>{t}</button>
           ))}
         </div>
-        <small>{rules.system === 'rafa' ? 'نقط كل دور بتتقرّب: آخر رقم من ٠ لـ ٥ ينزل، ومن ٦ لـ ٩ يطلع.' : 'النقط بتتحسب زي ما هي.'}</small>
+        <small>{rules.system === 'rafa' ? 'بنط كل دور بيتقرّب: آخر رقم من ٠ لـ ٥ ينزل، ومن ٦ لـ ٩ يطلع.' : 'البنط بيتحسب زي ما هو.'}</small>
         <div className="segmented" aria-label="الدور على كام">
-          {TARGETS[rules.system].map((t) => <button type="button" key={t} aria-pressed={rules.targetScore === t} onClick={() => setRules({ ...rules, targetScore: t })}>{t || 'دور واحد'}</button>)}
+          {TARGETS[rules.system].map((t) => <button type="button" key={t} aria-pressed={rules.targetScore === t} onClick={() => setRules({ ...rules, targetScore: t })}>{t ? `${t} بنط` : 'دور واحد'}</button>)}
         </div>
         {s.mode === '2v2' && (
           <fieldset className="stack">
@@ -120,7 +120,7 @@ function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; 
             {([['exclude_winner', 'تلات لعيبة', 'اللي دمنن بس هو اللي مش محسوب: بلاط شريكه + الاتنين المنافسين.'], ['losing_team', 'الفريق الخسران بس', 'بلاط اتنين الفريق الخسران، والفريق الكسبان مش محسوب.']] as const).map(([v, t, d]) => (
               <label className="check" key={v}><input type="radio" name="count2v2" checked={rules.count2v2 === v} onChange={() => setRules({ ...rules, count2v2: v })} /><span><b>{t}</b><small>{d}</small></span></label>
             ))}
-            <small>في القفلة محدش دمنن، فبيتحسب بلاط الفريق الخسران بس.</small>
+            <small>في القفلة: الفريق اللي فيه أقل لاعب بنط هو اللي يكسب، وبيتحسب بنط الفريق الخسران. ولو أقل بنط متساوي محدش ياخد.</small>
           </fieldset>
         )}
         <label className="check"><input type="checkbox" checked={!s.isPublic} onChange={(e) => up({ isPublic: !e.target.checked })} />روم خاصة (بالكود بس)</label>
@@ -135,8 +135,7 @@ function CreateRoom({ cafe, onClose, onCreate }: { cafe: Cafe; onClose(): void; 
             {select('firstStarter', 'مين يبدأ أول مرة', [['highest_double', 'أكبر دُش'], ['random', 'قرعة'], ['seat1', 'صاحب الكرسي الأول']])}
             {select('nextStarter', 'مين يبدأ بعد كده', [['winner', 'اللي كسب'], ['rotate', 'بالدور'], ['highest_double', 'أكبر دُش']])}
             {select('scoring', 'الحساب', [['losers_total', 'مجموع بلاط الخسرانين'], ['difference', 'الفرق بس']])}
-            {select('tie', 'لو القفلة تعادل', [['no_points', 'محدش ياخد'], ['carry', 'النقط تترحّل']])}
-            {s.mode === '2v2' && select('blockedCompare', 'القفلة في ٢ ضد ٢', [['team_total', 'مجموع الفريق'], ['lowest_player', 'أقل لاعب']])}
+            {select('tie', 'لو القفلة تعادل', [['no_points', 'محدش ياخد'], ['carry', 'البنط يترحّل']])}
             <label className="check"><input type="checkbox" checked={rules.magalli} onChange={(e) => setRules({ ...rules, magalli: e.target.checked })} />مِجَلّي (لو مقفولة يبقى "باس" عادي)</label>
           </div>
         </details>
@@ -242,7 +241,7 @@ function ProfilePanel({ profile, onProfile, toast, onClose }: { profile: Profile
           <input value={name} maxLength={20} aria-label="اسمك" onChange={(e) => setName(e.target.value)} /><button>احفظ</button>
         </form>
         <div className="avatars">{AVATARS.map((a) => <button key={a} aria-pressed={a === profile.avatar} onClick={() => save(a)}>{a}</button>)}</div>
-        <div className="stats">{([['عشرات', s.games], ['مكسب', s.wins], ['دومنة', s.dominos], ['نقط', s.points]] as const).map(([l, v]) => <div key={l}><b>{v}</b><small>{l}</small></div>)}</div>
+        <div className="stats">{([['عشرات', s.games], ['مكسب', s.wins], ['دومنة', s.dominos], ['بنط', s.points]] as const).map(([l, v]) => <div key={l}><b>{v}</b><small>{l}</small></div>)}</div>
         {!profile.registered && <p>احفظ حسابك عشان تدخل بيه من أي جهاز.</p>}
         <form className="stack" onSubmit={(e) => { e.preventDefault(); void auth('auth:login'); }}>
           <input dir="ltr" placeholder="اسم المستخدم" autoComplete="username" value={user} onChange={(e) => setUser(e.target.value)} />

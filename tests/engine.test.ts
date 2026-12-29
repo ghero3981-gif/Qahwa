@@ -29,13 +29,13 @@ test('distribution per mode', () => {
 });
 
 test('draw only from ends, only without a move; pass only after boneyard is empty', () => {
-  const g = rig('1v1', [['6-6', '1-1'], ['2-2', '3-3']], ['4-4', '5-5', '0-1']);
+  const g = rig('1v1', [['6-6', '1-1'], ['2-2', '3-3']], ['4-4', '5-5', '0-6']);
   E.play(g, 0, '6-6', 'right'); g.turn = 1;
   assert.throws(() => E.pass(g, 1), /must_draw/);
-  assert.throws(() => E.draw(g, 1, 'middle' as E.End), /illegal_move/);
-  assert.equal(E.draw(g, 1, 'left').id, '4-4');
-  assert.equal(E.draw(g, 1, 'right').id, '0-1');
-  assert.equal(E.draw(g, 1, 'right').id, '5-5');
+  assert.throws(() => E.draw(g, 1, 'middle' as E.Pile), /illegal_move/);
+  assert.equal(E.draw(g, 1, 'top').id, '4-4');
+  assert.equal(E.draw(g, 1, 'top').id, '5-5');
+  assert.throws(() => E.draw(g, 1, 'bottom'), /side_locked/);
 });
 
 test('a single playable tile is never auto-played and blocks MAGALLI', () => {
@@ -87,7 +87,7 @@ test('random full matches always terminate and conserve tiles', () => {
         assert.ok(++guard < 3000);
         if (g.result) { if (g.result.matchOver) break; E.nextRound(g, rand); continue; }
         const s = g.turn, o = E.options(g, s);
-        if (o.draw) E.draw(g, s, rand(2) ? 'left' : 'right');
+        if (o.draw) E.draw(g, s, g.drawSide ?? (rand(2) ? 'top' : 'bottom'));
         else if (o.pass) E.pass(g, s);
         else {
           const moves = g.hands[s].flatMap((t) => E.validEnds(g.chain, t).map((e) => [t.id, e] as const));
@@ -135,4 +135,66 @@ test('2v2 counting methods and targets', () => {
   for (const t of [101, 151, 201]) assert.equal(E.sanitizeRules({ system: 'points', targetScore: t }).targetScore, t);
   for (const t of [100, 150, 200]) assert.equal(E.sanitizeRules({ system: 'rafa', targetScore: t }).targetScore, t);
   assert.equal(E.sanitizeRules({ system: 'rafa', targetScore: 101 }).targetScore, 100);
+});
+
+const open6 = (boneyard: string[], mine = ['2-2']) => {
+  const g = rig('1v1', [['6-6', '1-1'], mine], boneyard);
+  E.play(g, 0, '6-6', 'right');
+  return g;
+};
+
+test('1v1 first draw: peek top and bottom, take one, side stays locked', () => {
+  const g = open6(['4-4', '5-5', '3-3', '6-0']);
+  const before = g.boneyard.map((t) => t.id);
+  E.peek(g, 1, 'top'); E.peek(g, 1, 'bottom'); E.peek(g, 1, 'top');
+  assert.deepEqual(g.boneyard.map((t) => t.id), before);       // looking moves nothing
+  assert.throws(() => E.peek(g, 0, 'top'), /not_your_turn/);
+  assert.equal(E.draw(g, 1, 'top').id, '4-4');
+  assert.deepEqual(g.boneyard.map((t) => t.id), ['5-5', '3-3', '6-0']);  // the rejected end stays
+  assert.equal(g.peek, null);
+  assert.throws(() => E.peek(g, 1, 'top'), /side_locked/);
+  assert.throws(() => E.draw(g, 1, 'bottom'), /side_locked/);
+  E.nextRound(Object.assign(g, { result: { matchOver: false, winnerSeat: 0 } as E.RoundResult }), rand);
+  assert.equal(g.drawSide, null);
+});
+
+test('1v1 keeps drawing while the pile holds a playable tile', () => {
+  const g = open6(['4-4', '5-5', '6-0']);
+  assert.equal(g.result, null);
+  E.draw(g, 1, 'top');
+  assert.equal(g.result, null);
+});
+
+test('1v1 stops at once when nothing in the pile can be played', () => {
+  const g = open6(['4-4', '5-5', '3-3']);
+  assert.equal(g.result!.kind, 'blocked');
+  assert.equal(g.result!.stoppedWithPile, true);
+  assert.equal(g.boneyard.length, 3);
+  assert.throws(() => E.draw(g, 1, 'top'), /round_over/);
+});
+
+test('2v2 block is won by the lowest single player, not the lower team total', () => {
+  // seats 0+2 = team A (2 and 5 pips), seats 1+3 = team B (0 and 10 pips)
+  const g = rig('2v2', [['6-6', '1-1'], ['0-0'], ['2-3'], ['5-5']]);
+  E.play(g, 0, '6-6', 'right');
+  assert.deepEqual(g.result!.pips, [2, 0, 5, 10]);
+  assert.deepEqual(g.result!.lows, [2, 0]);
+  assert.equal(g.result!.winnerSide, 1);
+  assert.equal(g.result!.points, 7);                     // team A's two hands
+  assert.deepEqual(g.history[0].lows, [2, 0]);
+});
+
+test('2v2 block rafa rounding applies to the losing team', () => {
+  const g = rig('2v2', [['6-6', '4-5', '3-4'], ['0-0'], ['2-3'], ['5-5']], [], { system: 'rafa' });
+  E.play(g, 0, '6-6', 'right');
+  assert.equal(g.result!.raw, 21);
+  assert.equal(g.result!.points, 20);
+});
+
+test('2v2 equal lowest players: nobody scores', () => {
+  const g = rig('2v2', [['6-6', '1-1'], ['0-2'], ['4-4'], ['5-5']], [], { tie: 'carry' });
+  E.play(g, 0, '6-6', 'right');
+  assert.equal(g.result!.winnerSide, null);
+  assert.equal(g.result!.points, 0);
+  assert.equal(g.carry, 0);
 });

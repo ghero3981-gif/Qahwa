@@ -53,6 +53,9 @@ def start(host, other):
     other.click("text=سيّق البلاطات")
     other.wait_for_function("() => window.__scene.view.game && !window.__scene.view.shuffle")
 
+def can_draw(p):
+    return p.evaluate("() => window.__scene.view.you.can.draw")
+
 def status(p):
     return p.inner_text(".status") if p.locator(".status").count() else ""
 
@@ -81,9 +84,14 @@ def take_turn(p, raz3=False, drag=False):
     v = version(p)
     if p.locator("button.magalli").count():
         p.click("button.magalli"); kind = "pass"
-    elif p.locator("text=اسحب من الشمال").count():
-        pos = screen(p, "bone", "left" if v % 2 else "right")
-        p.mouse.click(pos["x"], pos["y"]); kind = "draw"
+    elif can_draw(p):
+        side = p.evaluate("() => window.__scene.view.game.drawSide")
+        if not side:                                   # first draw of the round: look, then take
+            pos = screen(p, "bone", "top" if v % 2 else "bottom")
+            p.mouse.click(pos["x"], pos["y"]); p.click("text=خد دي")
+        else:
+            pos = screen(p, "bone", side); p.mouse.click(pos["x"], pos["y"])
+        kind = "draw"
     else:
         m = playable(p)[0]; end = m["ends"][0]
         if raz3: p.click("button.raz3")
@@ -159,7 +167,7 @@ with sync_playwright() as pw:
             for _ in range(60):
                 p = who_is_on([a, b])
                 if p is None: break
-                if p.locator("text=اسحب من الشمال").count():
+                if can_draw(p):
                     time.sleep(0.5); p.screenshot(path=SHOTS / "09-draw.png")
                     before = len(hand(p)); take_turn(p); drew = len(hand(p)) == before + 1
                     break
@@ -223,8 +231,8 @@ with sync_playwright() as pw:
     hidden = p.locator("text=تلات لعيبة").count() == 0
     p.click(".segmented >> text='٢ ضد ٢'")
     check("2v2 counting options appear only for 2v2", hidden and p.locator("text=تلات لعيبة").count() == 1)
-    p.click(".segmented >> text=رفع رفع")
-    check("rafa rafa offers 100 / 150 / 200", all(p.locator(f".segmented >> button:text-is('{n}')").count() == 1 for n in (100, 150, 200)))
+    p.click(".segmented >> button:text-is('رفع')")
+    check("rafa rafa offers 100 / 150 / 200", all(p.locator(f".segmented >> button:text-is('{n} بنط')").count() == 1 for n in (100, 150, 200)))
     p.wait_for_function("() => [...document.querySelectorAll('.previews img')].every(i => i.complete && i.naturalWidth)")
     check("both lighting previews load", p.locator(".previews img").count() == 2)
     p.screenshot(path=SHOTS / "16-create-room.png")

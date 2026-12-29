@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChatMsg, RoomView } from '../../shared/protocol.ts';
-import { sideOf, seatCount, type End } from '../../shared/engine.ts';
+import type { Choice, ChatMsg, RoomView } from '../../shared/protocol.ts';
+import { sideOf, seatCount, type End, type Pile } from '../../shared/engine.ts';
 import { req, storage } from './net.ts';
 import { TableScene, type HandMode, type Label } from './three/TableScene.ts';
 import { AudioSettings, Modal } from './ui.tsx';
@@ -49,7 +49,14 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
     setSelected(null); setRaz3(false);                       // RAZ3 is chosen again for every move
   }, [act, toast]);
 
-  const draw = useCallback((end: End) => { void act('game:draw', { end, version: latest.current.view.game!.version }); }, [act]);
+  // before the first draw a tap only looks at the tile; once a side is locked it draws from it
+  const draw = useCallback((end: Pile) => {
+    const v = latest.current.view;
+    const side = v.game!.drawSide;
+    if (side && side !== end) return toast(say('side_locked'));
+    void act(side ? 'game:draw' : 'game:peek', { end, version: v.game!.version });
+  }, [act, toast]);
+  const take = (end: Pile) => act('game:draw', { end, version: latest.current.view.game!.version });
 
   useEffect(() => {
     scene.current = new TableScene(host.current!, { select: setSelected, placeAt, draw }, setLabels);
@@ -130,7 +137,7 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
 
       <header className="bar">
         <button className="icon" aria-label="اخرج من الروم" onClick={() => { if (spectator || !playingNow || confirm('لو خرجت العشرة هتتلغي. متأكد؟')) void act('room:leave'); }}>🚪</button>
-        <div className="title"><b>{view.settings.name}</b><small>{CAFE_NAMES[view.settings.cafe].name} · {LIGHTS[view.settings.lighting]} · {MODES[view.settings.mode]} · <span dir="ltr">{view.code}</span>{spectator ? ' · بتتفرج' : ''}</small></div>
+        <div className="title"><b>{view.settings.name}{view.fawra > 0 && <em className="fawra">فورة {view.fawra}</em>}</b><small>{CAFE_NAMES[view.settings.cafe].name} · {LIGHTS[view.settings.lighting]} · {MODES[view.settings.mode]} · <span dir="ltr">{view.code}</span>{spectator ? ' · بتتفرج' : ''}</small></div>
         <span className={connected ? 'dot on' : 'dot'} title={connected ? 'متصل' : 'مفصول'} />
         <button className="icon" aria-label="الناس" onClick={() => setPanel(panel === 'people' ? null : 'people')}>👥{view.spectators.length > 0 && <em>{view.spectators.length}</em>}</button>
         <button className="icon" aria-label="الشات" onClick={() => setPanel(panel === 'chat' ? null : 'chat')}>💬{unread > 0 && <em>{unread}</em>}</button>
@@ -141,7 +148,7 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
         <div className="scores">
           {g.scores.map((s, i) => <span key={i} className={you.seat !== null && sideOf(view.settings.mode, you.seat) === i ? 'mine' : ''}>{view.settings.mode === '2v2' ? `فريق ${i + 1}: ` : ''}{sideName(i)} <b>{s}</b></span>)}
           {!shuffle && g.boneyard > 0 && <span>المسحب <b>{g.boneyard}</b></span>}
-          <span>{view.settings.rules.system === 'rafa' ? 'رفع رفع' : 'نقطة بنقطة'}{view.settings.rules.targetScore ? ` على ${view.settings.rules.targetScore}` : ''}</span>
+          <span>{view.settings.rules.system === 'rafa' ? 'رفع' : view.settings.rules.targetScore ? '' : 'بنط'}{view.settings.rules.targetScore ? ` على ${view.settings.rules.targetScore} بنط` : ''}</span>
         </div>
       )}
 
@@ -215,17 +222,24 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
         </div>
       )}
 
+      {view.vote && !shuffle && <VotePanel view={view} act={act} />}
+
       {waiter && <WaiterPanel key={waiter.id} view={view} act={act} />}
 
       {!spectator && g && !shuffle && !g.result && (
         <footer className="actions" ref={bar}>
           <p className={myTurn ? 'status mine' : 'status'} aria-live="polite">
             {!myTurn ? `دور ${view.seats[g.turn]?.name ?? ''}${view.seats[g.turn]?.online ? '' : ' (النت فصل، مستنيينه)'}`
-              : you.can.draw ? 'معندكش، اسحب من طرف المسحب'
+              : you.can.draw ? g.drawSide ? `معندكش، اسحب من ${g.drawSide === 'top' ? 'فوق' : 'تحت'}` : you.peek ? 'خدها، أو بص على الناحية التانية' : 'معندكش، بص على بلاطة فوق أو تحت'
                 : you.can.pass ? (view.settings.rules.magalli ? 'مفيش حاجة تركب' : 'مفيش حاجة تركب، قول باس')
                   : sel ? 'اضغط على المكان البرتقالي أو اسحب البلاطة' : 'دورك، اختار بلاطة'}
           </p>
-          {you.can.draw && <div className="row"><button className="primary" onClick={() => draw('left')}>اسحب من الشمال</button><button className="primary" onClick={() => draw('right')}>اسحب من اليمين</button></div>}
+          {you.can.draw && (g.drawSide
+            ? <button className="primary" onClick={() => take(g.drawSide!)}>اسحب من {g.drawSide === 'top' ? 'فوق' : 'تحت'}</button>
+            : <div className="row">
+                <div className="segmented">{(['top', 'bottom'] as const).map((p) => <button key={p} aria-pressed={you.peek?.side === p} onClick={() => draw(p)}>شوف {p === 'top' ? 'فوق' : 'تحت'}</button>)}</div>
+                {you.peek && <><span className="peek" dir="ltr">{you.peek.tile.a} | {you.peek.tile.b}</span><button className="primary" onClick={() => take(you.peek!.side)}>خد دي</button></>}
+              </div>)}
           {you.can.pass && <button className="magalli" onClick={() => act('game:pass', { version: g.version })}>{view.settings.rules.magalli ? '✋ مِجَلّي' : 'باس'}</button>}
           {myTurn && you.can.play && (
             <div className="row">
@@ -248,20 +262,24 @@ export function Room({ view, chats, connected, toast }: { view: RoomView; chats:
 
       {g?.result && !shuffle && showScore && (
         <div className="scorecard">
-          <h2>{g.result.winnerSide === null ? 'تعادل، محدش خد نقط' : `${g.result.matchOver ? 'مبروك العشرة' : 'الدور لـ'} ${sideName(g.result.winnerSide)}`}</h2>
+          <h2>{g.result.winnerSide === null ? 'تعادل، محدش خد بنط' : `${g.result.matchOver ? 'مبروك العشرة' : 'الدور لـ'} ${sideName(g.result.winnerSide)}`}</h2>
+          {g.result.stoppedWithPile && <p>مفيش في المسحب ولا بلاطة تركب، فالدور وقف.</p>}
+          {g.result.lows && (
+            <p>أقل بنط: {[0, 1].map((t) => <span key={t}> فريق {t + 1} ({sideName(t)}): <b>{g.result!.lows![t]}</b>{t === 0 ? ' ·' : ''}</span>)}</p>
+          )}
           {g.result.winnerSide !== null && (
-            <p>+<b>{g.result.points}</b> نقطة{view.settings.rules.system === 'rafa' ? ` (الحقيقي ${g.result.raw})` : ''}
+            <p>+<b>{g.result.points}</b> بنط{view.settings.rules.system === 'rafa' ? ` (الحقيقي ${g.result.raw})` : ''}
               <small>المحسوب: بلاط {g.result.counted.map((i) => view.seats[i]?.name).join(' + ')}</small></p>
           )}
           <ul>{view.seats.map((s, i) => <li key={i}><span>{s?.name ?? '—'}</span><span dir="ltr">{g.result!.hands[i].map((t) => `${t.a}|${t.b}`).join('  ') || '✓'}</span><b className={g.result!.counted.includes(i) ? 'counted' : 'skipped'}>{g.result!.pips[i]}</b></li>)}</ul>
           <details><summary>سجل الأدوار ({g.history.length})</summary>
-            <table><thead><tr><th>الدور</th><th>الكسبان</th><th>الحقيقي</th><th>المحسوب</th><th>المجموع</th></tr></thead>
-              <tbody>{g.history.map((h) => <tr key={h.round}><td>{h.round}</td><td>{h.winnerSide === null ? 'تعادل' : sideName(h.winnerSide)}</td><td>{h.raw}</td><td>{h.points}</td><td dir="ltr">{h.totals.join(' - ')}</td></tr>)}</tbody></table>
+            <table><thead><tr><th>الدور</th><th>الكسبان</th><th>أقل بنط</th><th>الحقيقي</th><th>المحسوب</th><th>المجموع</th></tr></thead>
+              <tbody>{g.history.map((h) => <tr key={h.round}><td>{h.round}</td><td>{h.winnerSide === null ? 'تعادل' : sideName(h.winnerSide)}</td><td dir="ltr">{h.lows ? h.lows.join(' - ') : '—'}</td><td>{h.raw}</td><td>{h.points}</td><td dir="ltr">{h.totals.join(' - ')}</td></tr>)}</tbody></table>
           </details>
           <div className="row">
             <button onClick={() => setShowScore(false)}>شوف الترابيزة</button>
-            {!spectator && !g.result.matchOver && <button className="primary" onClick={() => act('game:next', { version: g.version })}>الدور اللي بعده</button>}
-            {g.result.matchOver && view.hostId === you.userId && <button className="primary" onClick={() => act('game:start')}>عشرة تانية</button>}
+            {!spectator && !g.result.matchOver && !view.vote?.open && <button className="primary" onClick={() => act('game:next', { version: g.version })}>الدور اللي بعده</button>}
+            {g.result.matchOver && view.hostId === you.userId && !view.vote?.open && <button className="primary" onClick={() => act('game:start')}>عشرة تانية</button>}
           </div>
         </div>
       )}
@@ -343,5 +361,30 @@ function WaiterPanel({ view, act }: { view: RoomView; act(ev: string, d: object)
       {ordering && pending && !open && <button className="reopen-menu primary" onClick={() => setOpen(true)}>☕ اطلب مشروبك</button>}
       {ordering && seat !== null && !pending && <div className="ordered">{w.mine ? `طلبك: ${DRINKS[w.mine]}` : 'مش عايز حاجة'}</div>}
     </>
+  );
+}
+
+function VotePanel({ view, act }: { view: RoomView; act(ev: string, d: object): void }) {
+  const v = view.vote!;
+  const [min, setMin] = useState(false);
+  useEffect(() => setMin(false), [v.id, v.open]);
+  const two = v.losers.length === 2;
+  const cast = (choice: Choice, target?: string) => act('vote:cast', { id: v.id, choice, target });
+  const text = { one: 'يطلعوا لاعب من الخسرانين', two: 'يطلعوا الاتنين الخسرانين', stay: 'يكملوا فرجة' } as const;
+  if (min) return <button className="vote-tab primary" onClick={() => setMin(false)}>🗳 التصويت {v.voted}/{v.total}</button>;
+  return (
+    <section className="vote" aria-label="تصويت المتفرجين">
+      <header><b>تصويت فورة {v.fawra}</b><small>{v.open ? `صوّت ${v.voted} من ${v.total}` : 'خلص'}</small><button className="small" onClick={() => setMin(true)}>صغّر</button></header>
+      {v.result && <p><b>{text[v.result.choice]}</b>{v.result.removed.length > 0 && ` · طلع: ${v.result.removed.join(' و ')}`}</p>}
+      <div className="choices">
+        {two || v.losers.length === 1
+          ? v.losers.map((l) => <button key={l.userId} disabled={!v.canVote} onClick={() => cast('one', l.userId)}>يطلعوا {l.name}<span className="count">{v.targets[l.userId]}</span></button>)
+          : null}
+        {two && <button disabled={!v.canVote} onClick={() => cast('two')}>{text.two}<span className="count">{v.counts.two}</span></button>}
+        <button disabled={!v.canVote} onClick={() => cast('stay')}>{text.stay}<span className="count">{v.counts.stay}</span></button>
+      </div>
+      {two && <small>«لاعب من الخسرانين»: {v.counts.one} صوت</small>}
+      {v.mine && <small>صوتك اتسجل</small>}
+    </section>
   );
 }

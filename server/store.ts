@@ -52,9 +52,13 @@ function fileStore(file: string): Store {
   let timer: NodeJS.Timeout | null = null;
   const write = () => {
     timer = null;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file + '.tmp', JSON.stringify(db));
-    fs.renameSync(file + '.tmp', file);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file + '.tmp', JSON.stringify(db));
+      fs.renameSync(file + '.tmp', file);
+    } catch (e) {
+      console.error('could not save data, continuing in memory:', (e as Error).message);
+    }
   };
   const dirty = () => { timer ??= setTimeout(write, 200); };
   const flush = async () => { if (timer) { clearTimeout(timer); write(); } };

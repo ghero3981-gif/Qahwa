@@ -1,9 +1,19 @@
-import type { RoundRecord, Mode, Rules, Placed, Tile, RoundResult, End } from './engine.ts';
+import type { Pile, RoundRecord, Mode, Rules, Placed, Tile, RoundResult, End } from './engine.ts';
 
 export type Cafe = 'shams' | 'ahmedy' | 'khediwy';
 export type Lighting = 'asri' | 'sahranin';
 
 export interface ShuffleView { id: number; state: 'waiting' | 'animating'; seat: number | null; startAt: number; until: number }
+
+export type Choice = 'one' | 'two' | 'stay';
+export interface VoteView {
+  id: number; open: boolean; fawra: number;
+  losers: { userId: string; name: string }[];
+  counts: Record<Choice, number>; targets: Record<string, number>;
+  voted: number; total: number;
+  canVote: boolean; mine: { choice: Choice; target: string | null } | null;
+  result: { choice: Choice; removed: string[] } | null;      // names of removed players
+}
 
 /** 'coming' → 'ordering' → 'leaving' (orders taken) → 'serving' → 'drinking' → 'collecting' */
 export type WaiterPhase = 'coming' | 'ordering' | 'leaving' | 'serving' | 'drinking' | 'collecting';
@@ -36,8 +46,8 @@ export interface ChatMsg { id: number; from: string; avatar: string; text: strin
 
 export interface GameView {
   round: number; chain: Placed[]; openerIndex: number; turn: number; scores: number[];
-  history: RoundRecord[]; boneyard: number; version: number; result: RoundResult | null; carry: number;
-  lastAction: { n: number; type: 'start' | 'play' | 'draw' | 'pass'; seat: number; tileId?: string; end?: End; raz3?: boolean; domina?: boolean } | null;
+  history: RoundRecord[]; drawSide: Pile | null; boneyard: number; version: number; result: RoundResult | null; carry: number;
+  lastAction: { n: number; type: 'start' | 'play' | 'draw' | 'pass'; seat: number; tileId?: string; end?: End | Pile; raz3?: boolean; domina?: boolean } | null;
 }
 
 /** Built separately for every viewer: it only ever holds what that viewer may see. */
@@ -47,10 +57,13 @@ export interface RoomView {
   game: GameView | null;
   shuffle: ShuffleView | null;
   waiter: WaiterView | null;
+  fawra: number;                      // 0 before the first deal
+  vote: VoteView | null;
   now: number;                        // server clock, for synchronised animation
   you: {
     userId: string; seat: number | null;
     hand: Tile[];
+    peek: { side: Pile; tile: Tile } | null;         // only ever sent to the player looking
     can: { play: boolean; draw: boolean; pass: boolean };
     playable: { id: string; ends: End[] }[];
     revealed: { seat: number; hand: Tile[] }[];       // hands you were granted

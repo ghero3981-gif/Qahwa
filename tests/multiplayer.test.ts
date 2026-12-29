@@ -11,7 +11,7 @@ process.env.DATA_FILE ??= path.join(os.tmpdir(), `qahwa-test-${process.pid}.json
 const PORT = 4600;
 const TIMING = { shuffle: 80, arrive: 400, walk: 100, handle: 80, deliver: 500, collect: 500, offlineSkip: 300 };
 let app: Awaited<ReturnType<typeof startServer>>;
-before(async () => { app = await startServer({ port: PORT, timing: TIMING }); });
+before(async () => { app = await startServer({ port: PORT, timing: TIMING, guestLimit: 500 }); });
 after(async () => { for (const c of clients) c.sock.close(); await app.close(); });
 
 const clients: Client[] = [];
@@ -73,7 +73,7 @@ async function playRound(ps: Client[]) {
     const you = p.view!.you;
     const version = g.version;
     if (you.can.play) { const m = you.playable[0]; await p.ok('game:play', { tileId: m.id, end: m.ends[0], raz3: stats.plays % 3 === 0, version }); stats.plays++; }
-    else if (you.can.draw) { await p.ok('game:draw', { end: stats.draws % 2 ? 'left' : 'right', version }); stats.draws++; }
+    else if (you.can.draw) { await p.ok('game:draw', { end: p.view!.game!.drawSide ?? (stats.draws % 2 ? 'top' : 'bottom'), version }); stats.draws++; }
     else { assert.ok(you.can.pass); await p.ok('game:pass', { version }); stats.passes++; }
     // every client agrees on the public state
     for (const o of ps) assert.deepEqual(o.view!.game!.chain, ps[0].view!.game!.chain);
@@ -107,7 +107,7 @@ test('turn, ownership, duplicate and stale moves are rejected', async () => {
   await other.no('game:play', { tileId: other.view!.you.hand[0].id, end: 'right', version }, 'not_your_turn');
   await p.no('game:play', { tileId: other.view!.you.hand[0].id, end: 'right', version }, 'tile_not_in_hand');
   await p.no('game:pass', { version }, 'you_have_a_move');      // MAGALLI with a playable hand
-  await p.no('game:draw', { end: 'left', version }, 'you_have_a_move');
+  await p.no('game:draw', { end: 'top', version }, 'you_have_a_move');
   const move = { tileId: p.view!.you.playable[0].id, end: 'right', version };
   const [a, b] = await Promise.all([p.req('game:play', move), p.req('game:play', move)]);
   assert.deepEqual([a.ok, b.ok].sort(), [false, true]);
@@ -168,7 +168,7 @@ test('reconnect and server restart keep the hand and the table', async () => {
   ps[1].sock.close(); await sleep(150);
   assert.equal(ps[0].view!.seats[1]!.online, false);
   await app.close();
-  app = await startServer({ port: PORT, timing: TIMING });
+  app = await startServer({ port: PORT, timing: TIMING, guestLimit: 500 });
   const again = new Client();
   await again.ok('auth:token', { token: ps[1].token });
   assert.deepEqual(again.view!.you.hand, hand);
@@ -264,4 +264,147 @@ test('rafa rafa and both 2v2 counting methods reach the clients', async () => {
       assert.equal(ps[2].view!.game!.history.length, 1);
     }
   }
+});
+
+/** Play rounds until one has a winner (a tie opens no vote). */
+async function roundWithLoser(ps: Client[]) {
+  await begin(ps);
+  for (let i = 0; i < 12; i++) {
+    await playRound(ps);
+    await sleep(150);
+    const g = ps[0].view!.game!;
+    if (g.result!.winnerSide !== null) return g;
+    await begin(ps, 'game:next');
+  }
+  assert.fail('only ties');
+}
+async function watchers(code: string, n: number) {
+  const out: Client[] = [];
+  for (let i = 0; i < n; i++) { const c = await Client.make(`w${i}`); await c.ok('room:join', { code, as: 'spectator' }); out.push(c); }
+  return out;
+}
+const losersOf = (ps: Client[], mode: '1v1' | '2v2' | '1v1v1', winner: number) =>
+  ps.filter((_, seat) => (mode === '2v2' ? seat % 2 : seat) !== winner);
+
+test('1v1 first draw: only the drawer sees the peeked tile, side locks, survives reconnect', async () => {
+  const { ps, code } = await table('1v1', 2, { rules: { targetScore: 0 } });
+  const [w] = await watchers(code, 1);
+  let found = false;
+  for (let tries = 0; tries < 8 && !found; tries++) {
+    const t = tries ? await table('1v1', 2) : null;
+    const pair = t?.ps ?? ps;
+    const spec = t ? (await watchers(t.code, 1))[0] : w;
+    await begin(pair);
+    for (let i = 0; i < 40 && !found; i++) {
+      const g = pair[0].view!.game!;
+      if (g.result) break;
+      const p = pair[g.turn], you = p.view!.you, version = g.version;
+      if (you.can.draw) {
+        found = true;
+        const other = pair[1 - g.turn];
+        await other.no('game:peek', { end: 'top', version }, 'not_your_turn');
+        await spec.no('game:peek', { end: 'top', version }, 'not_a_player');
+        await p.ok('game:peek', { end: 'top', version });
+        const top = p.view!.you.peek!.tile.id;
+        assert.deepEqual(leaked(other.view!, [top]), []);
+        assert.deepEqual(leaked(spec.view!, [top]), []);
+        assert.equal(other.view!.you.peek, null);
+        await p.ok('game:peek', { end: 'bottom', version: p.view!.game!.version });
+        const bottom = p.view!.you.peek!.tile.id;
+        assert.notEqual(top, bottom);
+        assert.deepEqual(leaked(other.view!, [top, bottom]), []);
+        const again = new Client();
+        await again.ok('auth:token', { token: p.token });
+        await again.ok('room:join', { code: p.view!.code, as: 'player' });
+        assert.equal(again.view!.you.peek!.tile.id, bottom);
+        const left = p.view!.game!.boneyard;
+        await again.ok('game:draw', { end: 'bottom', version: again.view!.game!.version });
+        const after = again.view!;
+        assert.equal(after.game!.drawSide, 'bottom');
+        assert.equal(after.game!.boneyard, left - 1);
+        assert.ok(after.you.hand.some((x) => x.id === bottom));
+        assert.equal(after.you.peek, null);
+        assert.deepEqual(leaked(other.view!, [bottom]), []);
+        if (after.you.can.draw) await again.no('game:draw', { end: 'top', version: after.game!.version }, 'side_locked');
+      } else if (you.can.play) await p.ok('game:play', { tileId: you.playable[0].id, end: you.playable[0].ends[0], version });
+      else await p.ok('game:pass', { version });
+    }
+  }
+  assert.ok(found, 'no draw happened');
+});
+
+test('fawra counts completed rounds, survives reconnect, restarts with a new line-up', async () => {
+  const { ps, code } = await table('1v1', 2, { rules: { targetScore: 0 } });
+  assert.equal(ps[0].view!.fawra, 0);
+  await begin(ps);
+  assert.equal(ps[0].view!.fawra, 1);
+  await playRound(ps);
+  await begin(ps);                              // a new match with the same players
+  assert.equal(ps[0].view!.fawra, 2);
+  assert.equal(ps[0].view!.game!.round, 1);     // round numbers are independent
+  const again = new Client();
+  await again.ok('auth:token', { token: ps[1].token });
+  await again.ok('room:join', { code, as: 'player' });
+  assert.equal(again.view!.fawra, 2);
+  await playRound([ps[0], again]);
+  await again.ok('room:leave');
+  const third = await Client.make('third');
+  await third.ok('room:join', { code, as: 'player' });
+  await begin([ps[0], third]);
+  assert.equal(third.view!.fawra, 1);
+});
+
+test('2v2 vote: spectators only, once each, nothing moves until all voted, both losers leave', async () => {
+  const { ps, code } = await table('2v2', 4);
+  const w = await watchers(code, 3);
+  const g = await roundWithLoser(ps);
+  const losers = losersOf(ps, '2v2', g.result!.winnerSide!);
+  const id = w[0].view!.vote!.id;
+  assert.equal(w[0].view!.vote!.total, 3);
+  assert.equal(ps[0].view!.vote!.canVote, false);
+  await ps[0].no('vote:cast', { id, choice: 'stay' }, 'spectators_only');
+  await ps[0].no(g.result!.matchOver ? 'game:start' : 'game:next', g.result!.matchOver ? {} : { version: g.version }, 'vote_open');
+  await w[0].ok('vote:cast', { id, choice: 'two' });
+  await w[0].no('vote:cast', { id, choice: 'stay' }, 'already_voted');
+  await w[1].ok('vote:cast', { id, choice: 'two' });
+  assert.equal(w[2].view!.vote!.counts.two, 2);
+  assert.equal(w[2].view!.seats.filter(Boolean).length, 4);          // still seated
+  await w[2].ok('vote:cast', { id, choice: 'stay' });
+  const v = w[2].view!;
+  assert.equal(v.vote!.open, false);
+  assert.equal(v.vote!.result!.choice, 'two');
+  assert.equal(v.seats.filter(Boolean).length, 2);
+  assert.equal(v.spectators.length, 5);
+  assert.equal(v.game, null);
+  await losers[0].no('room:join', { code, as: 'player' }, 'benched');
+  await w[0].ok('room:join', { code, as: 'player' });
+  await w[1].ok('room:join', { code, as: 'player' });
+  assert.equal(w[0].view!.seats.filter(Boolean).length, 4);
+});
+
+test('vote for one named loser; a tie keeps everyone', async () => {
+  const { ps, code } = await table('1v1v1', 3);
+  const w = await watchers(code, 2);
+  let g = await roundWithLoser(ps);
+  let losers = losersOf(ps, '1v1v1', g.result!.winnerSide!);
+  let id = w[0].view!.vote!.id;
+  await w[0].ok('vote:cast', { id, choice: 'one', target: losers[0].id });
+  await w[1].ok('vote:cast', { id, choice: 'one', target: losers[1].id });       // names tie
+  assert.equal(w[0].view!.vote!.result!.choice, 'stay');
+  assert.equal(w[0].view!.seats.filter(Boolean).length, 3);
+
+  g = w[0].view!.game!;
+  await begin(ps, g.result!.matchOver ? 'game:start' : 'game:next');
+  await playRound(ps);
+  await sleep(150);
+  g = w[0].view!.game!;
+  if (g.result!.winnerSide === null) return;
+  assert.equal(w[0].view!.fawra, 2);
+  losers = losersOf(ps, '1v1v1', g.result!.winnerSide);
+  id = w[0].view!.vote!.id;
+  await w[0].ok('vote:cast', { id, choice: 'one', target: losers[1].id });
+  await w[1].ok('vote:cast', { id, choice: 'one', target: losers[1].id });
+  assert.equal(w[0].view!.vote!.result!.removed.length, 1);
+  assert.ok(w[0].view!.spectators.some((s) => s.userId === losers[1].id));
+  assert.equal(w[0].view!.seats.filter(Boolean).length, 2);
 });

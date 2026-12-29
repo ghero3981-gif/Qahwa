@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { layoutChain } from '../../../shared/layout.ts';
-import type { End, Tile } from '../../../shared/engine.ts';
+import type { End, Pile, Tile } from '../../../shared/engine.ts';
 import type { Cafe, RoomView } from '../../../shared/protocol.ts';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { faceTexture, backTexture } from './textures.ts';
@@ -14,7 +14,7 @@ export type HandMode = 'hold' | 'table';
 export interface SceneCallbacks {
   select(tileId: string | null): void;
   placeAt(tileId: string, end: End): void;
-  draw(end: End): void;
+  draw(end: Pile): void;
 }
 export interface Label { seat: number; x: number; y: number }
 
@@ -397,23 +397,27 @@ export class TableScene {
       }
     });
 
-    // boneyard: a face-down row, only the two ends can be taken
+    // boneyard: a face-down column at the right-hand side; only its two ends can be touched
     const n = g.boneyard;
+    const px = this.bound + 0.7;
+    const gap = this.bound < 6 ? 0.52 : 0.62, mid = this.bound < 6 ? -1.1 : -0.3;   // keep the near end on a phone screen
     for (let i = 0; i < n; i++) {
-      const t = makeTile();
-      const endTile = i === 0 || i === n - 1;
-      t.scale.setScalar(0.62);
-      t.position.set((i - (n - 1) / 2) * 0.68, 0.14, this.portrait ? -5.2 : -5.6);
-      if (endTile) {
-        const side: End = i === 0 ? 'left' : 'right';
+      const side: Pile | null = i === 0 ? 'top' : i === n - 1 ? 'bottom' : null;
+      const peeked = v.you.peek && side === v.you.peek.side ? v.you.peek.tile : null;
+      const t = makeTile(peeked ? [peeked.a, peeked.b] : undefined);
+      t.scale.setScalar(0.6);
+      t.rotation.y = Math.PI / 2;
+      t.position.set(px, 0.13, mid + (i - (n - 1) / 2) * gap);
+      if (side) {
         t.userData.bone = side;
-        if (v.you.can.draw) {
-          t.position.x += side === 'left' ? -0.35 : 0.35;
-          t.scale.setScalar(0.8);
-          const halo = new THREE.Mesh(new THREE.RingGeometry(0.85, 1.15, 24), new THREE.MeshBasicMaterial({ color: 0xff8a1f, transparent: true, opacity: 0.9 }));
-          halo.rotation.x = -Math.PI / 2; halo.position.y = -0.15;
+        const usable = v.you.can.draw && (!g.drawSide || g.drawSide === side);
+        if (usable) {
+          t.position.z += side === 'top' ? -0.55 : 0.55;
+          const halo = new THREE.Mesh(new THREE.RingGeometry(1.15, 1.45, 28), new THREE.MeshBasicMaterial({ color: 0xff8a1f, transparent: true, opacity: 0.9 }));
+          halo.rotation.x = -Math.PI / 2; halo.position.y = -0.14;
           t.add(halo);
         }
+        if (peeked) { t.scale.setScalar(1); t.rotation.y = 0; t.position.set(px - 0.9, 0.9, t.position.z); }
       }
       this.play.add(t);
     }
@@ -497,9 +501,11 @@ export class TableScene {
         t.scale.setScalar(s);
       }
       if (v.game!.turn === v.you.seat && !v.game!.result && !playable) {
-        ((t.children[1] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0x8f877a);
+        ((t.children[1] as THREE.Mesh).material as THREE.MeshStandardMaterial).color.setHex(0xe0d9cb);
       }
       if (sel) ((t.children[1] as THREE.Mesh).material as THREE.MeshStandardMaterial).emissive.setHex(0x5a2c00);
+      // held tiles do not shade each other; tiles on the table keep a light contact shadow
+      if (hold) t.traverse((o) => { o.castShadow = o.receiveShadow = false; });
       this.hand.add(t);
     });
     this.reattachDrag();

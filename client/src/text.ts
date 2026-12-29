@@ -14,7 +14,8 @@ export const ERRORS: Record<string, string> = {
   slow_down: 'براحة شوية', username_taken: 'الاسم ده متاخد', username_short: 'اسم المستخدم ٣ حروف على الأقل',
   password_short: 'الباسورد ٨ حروف على الأقل', bad_login: 'الاسم أو الباسورد غلط', requests_disabled: 'طلب رؤية البلاط مقفول في الروم دي',
   already_requested: 'طلبت خلاص', no_such_player: 'مفيش حد بالكود ده', not_online: 'صاحبك مش أونلاين',
-  timeout: 'النت بطيء، جرب تاني',
+  timeout: 'النت بطيء، جرب تاني', side_locked: 'ناحية السحب اتقفلت خلاص', vote_open: 'استنى المتفرجين يصوتوا', vote_closed: 'التصويت خلص',
+  already_voted: 'إنت صوّت خلاص', spectators_only: 'التصويت للمتفرجين بس', benched: 'استنى نص دقيقة، الكرسي للمتفرجين الأول',
   already_shuffling: 'حد سبقك وبيسيّق', ordering_closed: 'القهوجي مشي', already_ordered: 'طلبك اتسجل خلاص', already_registered: 'الحساب متسجل خلاص',
 };
 export const say = (e?: string) => ERRORS[e ?? ''] ?? 'حصلت مشكلة، جرب تاني';

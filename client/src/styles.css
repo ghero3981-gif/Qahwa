@@ -141,6 +141,14 @@ fieldset{border:1px solid #7a4c2b;border-radius:12px;padding:.5rem .7rem}
 .drinks button{min-height:38px;padding:.2rem;font-size:.85rem}
 .drinks button[aria-pressed=true]{background:var(--cream);color:var(--brown)}
 @media(min-width:700px){.menu{width:620px}.drinks{grid-template-columns:repeat(4,1fr)}}
+.fawra{font-style:normal;background:var(--orange);color:#fff;border-radius:10px;padding:0 .5rem;margin-inline-start:.4rem;font-size:.75rem}
+.peek{background:#f6edd5;color:#17100a;border-radius:8px;padding:.2rem .7rem;font-weight:900;font-size:1.2rem}
+.vote{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);width:min(360px,94vw);background:#2b170cf7;border:1px solid var(--orange);border-radius:16px;padding:.55rem;display:flex;flex-direction:column;gap:.35rem;text-align:center;z-index:12}
+.vote header{display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+.vote .choices{display:flex;flex-direction:column;gap:.3rem}
+.vote .choices button{display:flex;justify-content:space-between;align-items:center;min-height:38px}
+.vote .count{font-style:normal;background:#1b0e07;border-radius:8px;padding:0 .5rem}
+.vote-tab{position:absolute;bottom:8px;inset-inline-end:.5rem;z-index:12}
 .reopen-menu{position:absolute;left:50%;transform:translateX(-50%);top:196px;z-index:9;white-space:nowrap}
 .ordered{position:absolute;top:196px;left:50%;transform:translateX(-50%);background:#1b0e07e0;border-radius:20px;padding:.1rem .9rem;font-size:.82rem;white-space:nowrap}
 .scorecard .counted{color:var(--orange)}

@@ -227,13 +227,14 @@ export function buildEnvironment(cafe: Cafe, detail: number): Environment {
       scene.background = bg;
       scene.fog = new THREE.Fog(bg, 75, 170);
       // golden hour: low sun, long soft shadows. Night: faint cool moon, warm lamps.
-      hemi.color.set(dusk ? 0xffe3b8 : 0x8e9ccc);
-      hemi.groundColor.set(dusk ? 0x5a3416 : 0x2a1a10);
-      hemi.intensity = dusk ? 1.05 : 0.55;
+      hemi.color.set(dusk ? 0xffe3b8 : cafe === 'shams' ? 0xd9c3a4 : cafe === 'khediwy' ? 0xc9c4cc : 0xdcc4ac);
+      hemi.groundColor.set(dusk ? 0x5a3416 : 0x4a3020);
+      hemi.intensity = dusk ? 1.05 : detail < 1 ? 1.05 : 0.88;       // phones have no extra lamps
       sun.color.set(dusk ? 0xffb765 : 0x9fb0e8);
-      sun.intensity = dusk ? (outdoor ? 2 : 1.3) : 0.35;
+      sun.intensity = dusk ? (outdoor ? 2 : 1.3) : 0.6;
+      sun.shadow.intensity = dusk ? 0.75 : 0.6;
       sun.position.set(...(dusk ? [-22, 15, -6] : [8, 26, 8]) as [number, number, number]);
-      lampBase = dusk ? 50 : 170;
+      lampBase = dusk ? 50 : 200;
       lamp.intensity = lampBase;
       night.forEach((l) => { l.intensity = 140; l.visible = !dusk; });
       bulb.emissiveIntensity = dusk ? 0.15 : 2.6;
@@ -245,8 +246,8 @@ export function buildEnvironment(cafe: Cafe, detail: number): Environment {
         u.turbidity.value = 8; u.rayleigh.value = 3; u.mieCoefficient.value = 0.006; u.mieDirectionalG.value = 0.8;
         u.sunPosition.value.set(-0.8, 0.12, -0.6);
       }
-      scene.environmentIntensity = dusk ? 0.35 : 0.14;
-      renderer.toneMappingExposure = dusk ? 0.92 : 1.02;
+      scene.environmentIntensity = dusk ? 0.35 : 0.22;
+      renderer.toneMappingExposure = dusk ? 0.92 : 1.1;
     },
     animate(t) { lamp.intensity = lampBase * (1 + Math.sin(t * 2.3) * 0.02); },
   };

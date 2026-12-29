@@ -1,13 +1,14 @@
 // Pure domino rules. The server is the only caller that mutates game state.
 export type Mode = '1v1' | '2v2' | '1v1v1';
 export type End = 'left' | 'right';
+/** The two accessible ends of the boneyard: top = first tile of the row, bottom = last. */
+export type Pile = 'top' | 'bottom';
 export interface Tile { id: string; a: number; b: number }
 
 export interface Rules {
   firstStarter: 'highest_double' | 'random' | 'seat1';
   nextStarter: 'winner' | 'rotate' | 'highest_double';
   magalli: boolean;
-  blockedCompare: 'team_total' | 'lowest_player'; // 2v2 only
   count2v2: 'losing_team' | 'exclude_winner';     // 2v2 domino: count 2 losers, or everyone but the player who went out
   system: 'points' | 'rafa';                      // rafa: each round total is rounded to tens
   scoring: 'losers_total' | 'difference';
@@ -17,7 +18,7 @@ export interface Rules {
 
 export const DEFAULT_RULES: Rules = {
   firstStarter: 'highest_double', nextStarter: 'winner', magalli: true,
-  blockedCompare: 'team_total', count2v2: 'losing_team', system: 'points', scoring: 'losers_total',
+  count2v2: 'losing_team', system: 'points', scoring: 'losers_total',
   tie: 'no_points', targetScore: 101,
 };
 
@@ -35,7 +36,6 @@ export function sanitizeRules(input: unknown): Rules {
     firstStarter: pick(i.firstStarter, ['highest_double', 'random', 'seat1'] as const, D.firstStarter),
     nextStarter: pick(i.nextStarter, ['winner', 'rotate', 'highest_double'] as const, D.nextStarter),
     magalli: typeof i.magalli === 'boolean' ? i.magalli : D.magalli,
-    blockedCompare: pick(i.blockedCompare, ['team_total', 'lowest_player'] as const, D.blockedCompare),
     // rooms saved before this setting existed used a boolean
     count2v2: pick(i.count2v2 ?? (i.countPartnerPips === true ? 'exclude_winner' : undefined), ['losing_team', 'exclude_winner'] as const, D.count2v2),
     system: pick(i.system, ['points', 'rafa'] as const, D.system),
@@ -76,6 +76,8 @@ export interface RoundResult {
   raw: number;                 // before rafa rounding
   counted: number[];           // seats whose pips were counted
   pips: number[];              // per seat
+  lows: number[] | null;       // 2v2 block: lowest single player of each team
+  stoppedWithPile: boolean;    // boneyard still had tiles, none of them playable
   hands: Tile[][];             // shown once the round is over
   matchOver: boolean;
 }
@@ -85,7 +87,7 @@ export interface Placed { a: number; b: number; id: string; seat: number }
 
 export interface RoundRecord {
   round: number; kind: 'domino' | 'blocked'; winnerSide: number | null;
-  pips: number[]; counted: number[]; raw: number; points: number; totals: number[];
+  pips: number[]; counted: number[]; raw: number; points: number; totals: number[]; lows: number[] | null;
 }
 
 export interface Game {
@@ -94,6 +96,8 @@ export interface Game {
   round: number;
   hands: Tile[][];
   boneyard: Tile[];
+  drawSide: Pile | null;       // locked by the first tile drawn in the round
+  peek: { seat: number; side: Pile } | null;   // tile the first drawer is looking at
   chain: Placed[];
   openerIndex: number;
   turn: number;
@@ -129,7 +133,7 @@ export function newGame(mode: Mode, rules: Rules, rand: (n: number) => number): 
   const starter = rules.firstStarter === 'seat1' ? 0
     : rules.firstStarter === 'random' ? rand(seatCount(mode)) : highestOpening(hands);
   return {
-    mode, rules, round: 1, hands, boneyard, chain: [], openerIndex: 0, turn: starter, starter,
+    mode, rules, round: 1, hands, boneyard, drawSide: null, peek: null, chain: [], openerIndex: 0, turn: starter, starter,
     passes: 0, scores: new Array(sideCount(mode)).fill(0), carry: 0, result: null, history: [], version: 1,
   };
 }
@@ -142,7 +146,7 @@ export function nextRound(g: Game, rand: (n: number) => number): void {
   const rotate = (g.starter + 1) % seatCount(g.mode);
   g.starter = g.rules.nextStarter === 'highest_double' ? highestOpening(hands)
     : g.rules.nextStarter === 'winner' && prev.winnerSeat !== null ? prev.winnerSeat : rotate;
-  Object.assign(g, { hands, boneyard, chain: [], openerIndex: 0, turn: g.starter, passes: 0, result: null });
+  Object.assign(g, { hands, boneyard, drawSide: null, peek: null, chain: [], openerIndex: 0, turn: g.starter, passes: 0, result: null });
   g.round++;
   g.version++;
 }
@@ -208,14 +212,31 @@ export function play(g: Game, seat: number, tileId: string, end: End): { dominoe
   return { dominoed: false };
 }
 
-/** Only the two exposed ends of the boneyard row can be taken. */
-export function draw(g: Game, seat: number, side: End): Tile {
+function assertCanDraw(g: Game, seat: number, side: Pile) {
   assertTurn(g, seat);
   if (hasMove(g, seat)) throw new GameError('you_have_a_move');
   if (!g.boneyard.length) throw new GameError('boneyard_empty');
-  if (side !== 'left' && side !== 'right') throw new GameError('illegal_move');
-  const t = side === 'left' ? g.boneyard.shift()! : g.boneyard.pop()!;
+  if (side !== 'top' && side !== 'bottom') throw new GameError('illegal_move');
+  if (g.drawSide && side !== g.drawSide) throw new GameError('side_locked');
+}
+
+export const pileEnd = (g: Game, side: Pile) => g.boneyard[side === 'top' ? 0 : g.boneyard.length - 1];
+
+/** Look at an end tile without moving anything. Only before the round's first draw. */
+export function peek(g: Game, seat: number, side: Pile): void {
+  assertCanDraw(g, seat, side);
+  if (g.drawSide) throw new GameError('side_locked');
+  g.peek = { seat, side };
+  g.version++;
+}
+
+/** Take the end tile. The first one taken fixes the side for both players until the round ends. */
+export function draw(g: Game, seat: number, side: Pile): Tile {
+  assertCanDraw(g, seat, side);
+  const t = side === 'top' ? g.boneyard.shift()! : g.boneyard.pop()!;
   g.hands[seat].push(t);
+  g.drawSide = side;
+  g.peek = null;
   g.version++;
   if (isBlocked(g)) finish(g, 'blocked', null);
   return t;
@@ -230,8 +251,10 @@ export function pass(g: Game, seat: number): void {
   g.version++;
 }
 
+/** Nobody can play and nothing left in the boneyard could ever be played. */
 export const isBlocked = (g: Game) =>
-  g.chain.length > 0 && g.boneyard.length === 0 && g.hands.every((_, s) => !hasMove(g, s));
+  g.chain.length > 0 && g.hands.every((_, s) => !hasMove(g, s))
+  && g.boneyard.every((t) => validEnds(g.chain, t).length === 0);
 
 function finish(g: Game, kind: 'domino' | 'blocked', outSeat: number | null) {
   const pips = g.hands.map(pipsOf);
@@ -241,12 +264,12 @@ function finish(g: Game, kind: 'domino' | 'blocked', outSeat: number | null) {
 
   let winnerSeat = outSeat;
   let winnerSide = outSeat === null ? null : sideOf(g.mode, outSeat);
+  // 2v2 block: each team is judged by its lowest single player, never by its total
+  const lows = kind === 'blocked' && g.mode === '2v2'
+    ? [0, 1].map((side) => Math.min(...pips.filter((_, seat) => sideOf(g.mode, seat) === side))) : null;
 
   if (kind === 'blocked') {
-    // the value compared for each side
-    const value = g.mode === '2v2' && g.rules.blockedCompare === 'lowest_player'
-      ? sideTotal.map((_, side) => Math.min(...pips.filter((__, seat) => sideOf(g.mode, seat) === side)))
-      : sideTotal;
+    const value = lows ?? sideTotal;
     const min = Math.min(...value);
     const winners = value.flatMap((v, side) => (v === min ? [side] : []));
     if (winners.length === 1) {
@@ -272,12 +295,12 @@ function finish(g: Game, kind: 'domino' | 'blocked', outSeat: number | null) {
     g.carry = 0;
     points = g.rules.system === 'rafa' ? rafa(raw) : raw;
     g.scores[winnerSide] += points;
-  } else if (g.rules.tie === 'carry') {
+  } else if (g.rules.tie === 'carry' && !lows) {      // equal lows in 2v2: nobody scores, start the next round
     g.carry += Math.min(...sideTotal);
   }
-  g.history.push({ round: g.round, kind, winnerSide, pips, counted, raw, points, totals: g.scores.slice() });
+  g.history.push({ round: g.round, kind, winnerSide, pips, counted, raw, points, totals: g.scores.slice(), lows });
 
   const matchOver = winnerSide !== null &&
     (g.rules.targetScore === 0 || g.scores[winnerSide] >= g.rules.targetScore);
-  g.result = { kind, winnerSeat, winnerSide, points, raw, counted, pips, hands: g.hands.map((h) => h.slice()), matchOver };
+  g.result = { kind, winnerSeat, winnerSide, points, raw, counted, lows, stoppedWithPile: kind === 'blocked' && g.boneyard.length > 0, pips, hands: g.hands.map((h) => h.slice()), matchOver };
 }

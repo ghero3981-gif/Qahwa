@@ -8,10 +8,20 @@ import * as E from '../shared/engine.ts';
 import type { Cafe, ChatMsg, Friend, GameView, Profile, RoomSettings, RoomSummary, RoomView } from '../shared/protocol.ts';
 import { createStore, type User } from './store.ts';
 import { DRINKS, WALK_MS, HANDLE_MS } from '../shared/menu.ts';
-import type { ShuffleView, WaiterPhase } from '../shared/protocol.ts';
+import type { Choice, ShuffleView, VoteView, WaiterPhase } from '../shared/protocol.ts';
 
 export interface Timing { shuffle: number; arrive: number; walk: number; handle: number; deliver: number; collect: number; offlineSkip: number }
 export const TIMING: Timing = { shuffle: 4500, arrive: 60_000, walk: WALK_MS, handle: HANDLE_MS, deliver: 120_000, collect: 120_000, offlineSkip: 60_000 };
+
+interface Vote {
+  id: number; open: boolean; fawra: number; losers: string[]; eligible: string[];
+  ballots: Record<string, { choice: Choice; target: string | null }>;
+  result: { choice: Choice; removed: string[] } | null;
+}
+/** A fawra is one completed round of the same line-up; the count survives new matches. */
+interface Fawra { session: string; number: number; lineup: string[]; done: boolean }
+interface FawraRecord { session: string; number: number; lineup: string[]; at: number; vote: Vote | null }
+const BENCH_MS = 30_000;          // voted-off players wait this long so a spectator can take the seat
 
 interface Waiter { id: number; phase: 'scheduled' | WaiterPhase; since: number; orders: Record<string, string | null> }
 
@@ -27,6 +37,11 @@ interface Room {
   chat: ChatMsg[];
   shuffle: (Omit<ShuffleView, 'seat'> & { by: string | null }) | null;
   waiter: Waiter | null;
+  fawra: Fawra | null;
+  fawraLog: FawraRecord[];
+  vote: Vote | null;
+  benched: Record<string, number>;       // userId -> may sit again after
+  matchLog: { at: number; lineup: string[]; scores: number[]; history: E.RoundRecord[] }[];
   touched: number;
 }
 
@@ -44,7 +59,7 @@ const hashPass = (pw: string, salt = randomBytes(16).toString('hex')) =>
 class Refuse extends Error {}
 const need: (c: unknown, msg: string) => asserts c = (c, msg) => { if (!c) throw new Refuse(msg); };
 
-export async function startServer(opts: { port: number; idleRoomMs?: number; timing?: Partial<Timing> }) {
+export async function startServer(opts: { port: number; idleRoomMs?: number; timing?: Partial<Timing>; guestLimit?: number }) {
   const T: Timing = { ...TIMING, ...opts.timing };
   const store = await createStore();
   const users = new Map((await store.loadUsers()).map((u) => [u.id, u]));
@@ -55,6 +70,8 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
     if (r.game) { r.game.rules = E.sanitizeRules(r.game.rules); r.game.history ??= []; }
     r.shuffle ??= null;
     r.waiter ??= null;
+    r.fawra ??= null; r.fawraLog ??= []; r.vote ??= null; r.benched ??= {}; r.matchLog ??= [];
+    if (r.game) { r.game.drawSide ??= null; r.game.peek ??= null; }
     r.touched = Date.now();
     return r;
   };
@@ -111,17 +128,20 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       spectators: r.spectators.map(who),
       game: g ? {
         round: g.round, chain: g.chain, openerIndex: g.openerIndex, turn: g.turn, scores: g.scores,
-        history: g.history, boneyard: g.boneyard.length, version: g.version, result: g.result, carry: g.carry, lastAction: r.lastAction,
+        history: g.history, drawSide: g.drawSide, boneyard: g.boneyard.length, version: g.version, result: g.result, carry: g.carry, lastAction: r.lastAction,
       } : null,
       shuffle: r.shuffle ? {
         id: r.shuffle.id, state: r.shuffle.state, startAt: r.shuffle.startAt, until: r.shuffle.until,
         seat: r.shuffle.by ? r.seats.indexOf(r.shuffle.by) : null,
       } : null,
       waiter: waiterView(r, userId),
+      fawra: r.fawra?.number ?? 0,
+      vote: voteView(r, userId),
       now: Date.now(),
       you: {
         userId, seat: seat >= 0 ? seat : null,
         hand: g && seat >= 0 ? g.hands[seat] : [],
+        peek: g?.peek && g.peek.seat === seat && !g.result ? { side: g.peek.side, tile: E.pileEnd(g, g.peek.side) } : null,
         can: g && seat >= 0 ? E.options(g, seat) : { play: false, draw: false, pass: false },
         playable: g && seat >= 0 && !g.result && g.turn === seat
           ? g.hands[seat].map((t) => ({ id: t.id, ends: E.validEnds(g.chain, t) })).filter((p) => p.ends.length)
@@ -133,6 +153,80 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
         watching: r.grants.filter((x) => x.player === userId).map((x) => who(x.spectator)),
       },
     };
+  }
+
+  // ---- fawra and spectator voting ----
+  function voteView(r: Room, userId: string): VoteView | null {
+    const v = r.vote;
+    if (!v) return null;
+    const name = (id: string) => users.get(id)!.name;
+    const ballots = Object.values(v.ballots);
+    return {
+      id: v.id, open: v.open, fawra: v.fawra,
+      losers: v.losers.map((id) => ({ userId: id, name: name(id) })),
+      counts: { one: 0, two: 0, stay: 0, ...Object.fromEntries((['one', 'two', 'stay'] as const).map((c) => [c, ballots.filter((b) => b.choice === c).length])) },
+      targets: Object.fromEntries(v.losers.map((id) => [id, ballots.filter((b) => b.choice === 'one' && b.target === id).length])),
+      voted: ballots.length, total: v.eligible.length,
+      canVote: v.open && v.eligible.includes(userId) && !v.ballots[userId],
+      mine: v.ballots[userId] ?? null,
+      result: v.result && { choice: v.result.choice, removed: v.result.removed.map(name) },
+    };
+  }
+
+  /** Called once, when a round ends. */
+  function completeFawra(r: Room) {
+    const g = r.game!, res = g.result!;
+    if (!r.fawra) return;
+    r.fawra.done = true;
+    const losers = res.winnerSide === null ? []
+      : r.seats.filter((_, seat) => E.sideOf(g.mode, seat) !== res.winnerSide) as string[];
+    const eligible = r.spectators.filter(online);
+    r.vote = losers.length && eligible.length
+      ? { id: ++r.actionSeq, open: true, fawra: r.fawra.number, losers, eligible, ballots: {}, result: null } : null;
+    r.fawraLog = [...r.fawraLog, { session: r.fawra.session, number: r.fawra.number, lineup: r.fawra.lineup, at: Date.now(), vote: r.vote }].slice(-100);
+  }
+
+  /** Closes the vote once every eligible spectator has voted. A tie at any step means nobody leaves. */
+  function settleVote(r: Room): boolean {
+    const v = r.vote;
+    if (!v?.open) return false;
+    const before = v.eligible.length;
+    v.eligible = v.eligible.filter((id) => r.spectators.includes(id)
+      && (online(id) || !!v.ballots[id] || Date.now() - (offlineAt.get(id) ?? Date.now()) < T.offlineSkip));
+    for (const id of Object.keys(v.ballots)) if (!v.eligible.includes(id)) delete v.ballots[id];
+    if (v.eligible.some((id) => !v.ballots[id])) return v.eligible.length !== before;
+
+    const ballots = Object.values(v.ballots);
+    const winnerOf = <T,>(items: T[]): T | null => {
+      const n = new Map<T, number>();
+      items.forEach((x) => n.set(x, (n.get(x) ?? 0) + 1));
+      const top = Math.max(0, ...n.values());
+      const best = [...n].filter(([, c]) => c === top);
+      return best.length === 1 ? best[0][0] : null;
+    };
+    let choice: Choice = winnerOf(ballots.map((b) => b.choice)) ?? 'stay';
+    let removed: string[] = [];
+    if (choice === 'two') removed = v.losers;
+    if (choice === 'one') {
+      const target = winnerOf(ballots.filter((b) => b.choice === 'one').map((b) => b.target!));
+      if (target) removed = [target]; else choice = 'stay';
+    }
+    removed = removed.filter((id) => r.seats.includes(id));
+    v.open = false;
+    v.result = { choice, removed };
+    if (removed.length) benchPlayers(r, removed);
+    return true;
+  }
+
+  /** New line-up: the match ends (kept in the log), the removed players move to the spectators. */
+  function benchPlayers(r: Room, removed: string[]) {
+    if (r.game) r.matchLog = [...r.matchLog, { at: Date.now(), lineup: r.seats.slice() as string[], scores: r.game.scores, history: r.game.history }].slice(-20);
+    r.game = null; r.shuffle = null; r.waiter = null; r.lastAction = null; r.fawra = null; r.grants = []; r.requests = [];
+    for (const id of removed) {
+      r.seats[r.seats.indexOf(id)] = null;
+      r.spectators.push(id);
+      r.benched[id] = Date.now() + BENCH_MS;
+    }
   }
 
   function sync(r: Room) {
@@ -159,6 +253,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       // a player who walks out ends the match for everyone
       if (playing(r)) io.to(r.code).emit('notice', 'match_abandoned');
       r.game = null; r.shuffle = null; r.waiter = null; r.lastAction = null; r.grants = []; r.requests = [];
+      r.fawra = null; r.vote = null;
     }
     r.spectators = r.spectators.filter((x) => x !== id);
     dropViewing(r, id);
@@ -176,12 +271,13 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
     if (r.seats.includes(userId)) { /* a seated player cannot become a spectator of the same table */ }
     else if (as === 'player') {
       need(!playing(r), 'match_in_progress');
+      need(!((r.benched[userId] ?? 0) > Date.now()), 'benched');
       const seat = Number.isInteger(wanted) && r.seats[wanted!] === null ? wanted! : r.seats.indexOf(null);
       need(seat >= 0, 'room_full');
       r.spectators = r.spectators.filter((x) => x !== userId);
       dropViewing(r, userId);
       r.seats[seat] = userId;
-      r.game = null; r.lastAction = null; r.waiter = null;
+      r.game = null; r.lastAction = null; r.waiter = null; r.vote = null;
     } else if (!r.spectators.includes(userId)) {
       need(r.settings.allowSpectators, 'no_spectators');
       need(r.spectators.length < r.settings.maxSpectators, 'spectators_full');
@@ -211,7 +307,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
     };
     const r: Room = {
       code: c, settings, hostId: userId, seats: new Array(E.seatCount(settings.mode)).fill(null),
-      spectators: [], game: null, lastAction: null, actionSeq: 0, requests: [], grants: [], chat: [], shuffle: null, waiter: null, touched: Date.now(),
+      spectators: [], game: null, lastAction: null, actionSeq: 0, requests: [], grants: [], chat: [], shuffle: null, waiter: null, fawra: null, fawraLog: [], vote: null, benched: {}, matchLog: [], touched: Date.now(),
     };
     rooms.set(c, r);
     return r;
@@ -243,7 +339,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
   }
 
   const afterAction = (r: Room) => {
-    if (r.game!.result) recordStats(r);
+    if (r.game!.result) { recordStats(r); completeFawra(r); }
     if (r.game!.result?.matchOver) { r.grants = []; r.requests = []; }   // viewing permission ends with the match
     sync(r);
   };
@@ -254,6 +350,10 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
   /** The deal happens here, from the server's own random source. The shuffle animation has no input into it. */
   function dealRound(r: Room) {
     r.shuffle = null;
+    r.vote = null; r.benched = {};
+    const lineup = (r.seats as string[]).slice().sort();
+    if (r.fawra?.lineup.join() !== lineup.join()) r.fawra = { session: randomUUID(), number: 1, lineup, done: false };
+    else if (r.fawra.done) { r.fawra.number++; r.fawra.done = false; }
     if (r.game) E.nextRound(r.game, rand);
     else r.game = E.newGame(r.settings.mode, r.settings.rules, rand);
     r.lastAction = { n: ++r.actionSeq, type: 'start', seat: r.game.turn };
@@ -291,6 +391,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       let changed = false;
       if (r.shuffle?.state === 'animating' && now >= r.shuffle.until) { dealRound(r); changed = true; }
       if (advanceWaiter(r, now)) changed = true;
+      if (settleVote(r)) changed = true;
       if (changed) sync(r);
     }
   }, Math.max(20, Math.min(200, T.walk / 4)));
@@ -352,7 +453,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
     const newToken = (u: User) => { const t = randomBytes(32).toString('hex'); u.tokenHash = sha(t); return t; };
 
     on('auth:guest', ({ name, avatar }) => {
-      need(!limited(`guest:${ip}`, 30, 600_000), 'slow_down');
+      need(!limited(`guest:${ip}`, opts.guestLimit ?? 30, 600_000), 'slow_down');
       let fc = code(8);
       while ([...users.values()].some((u) => u.friendCode === fc)) fc = code(8);
       const u: User = {
@@ -463,6 +564,7 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       const r = myRoom();
       need(r.hostId === me!.id, 'host_only');
       need(!playing(r), 'match_in_progress');
+      need(!r.vote?.open, 'vote_open');
       need(r.seats.every((id) => id && online(id)), 'waiting_for_players');
       r.game = null; r.lastAction = null; r.grants = []; r.requests = [];
       askForShuffle(r);
@@ -474,7 +576,9 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       need(!r.shuffle, 'stale');
       need(g.result, 'round_not_over');
       need(!g.result.matchOver, 'match_over');
+      need(!r.vote?.open, 'vote_open');
       need(r.seats.every(Boolean), 'waiting_for_players');
+      r.vote = null;
       askForShuffle(r);
       sync(r);
     });
@@ -503,6 +607,25 @@ export async function startServer(opts: { port: number; idleRoomMs?: number; tim
       const { dominoed } = E.play(g, seat, String(tileId), end);
       r.lastAction = { n: ++r.actionSeq, type: 'play', seat, tileId, end, raz3: raz3 === true, domina: dominoed };
       afterAction(r);
+    });
+    on('game:peek', ({ end, version }) => {
+      const r = myRoom(); const seat = seatOf(r); const g = fresh(r, version);
+      E.peek(g, seat, end);                                  // the value only travels in this player's own view
+      sync(r);
+    });
+    on('vote:cast', ({ id, choice, target }) => {
+      const r = myRoom();
+      const v = r.vote;
+      need(r.spectators.includes(me!.id), 'spectators_only');
+      need(v && v.open && v.id === id, 'vote_closed');
+      need(v.eligible.includes(me!.id), 'spectators_only');
+      need(!v.ballots[me!.id], 'already_voted');
+      need(choice === 'stay' || choice === 'one' || (choice === 'two' && v.losers.length === 2), 'bad_request');
+      const who = choice !== 'one' ? null : v.losers.length === 1 ? v.losers[0] : String(target);
+      need(who === null || v.losers.includes(who), 'bad_request');
+      v.ballots[me!.id] = { choice, target: who };
+      settleVote(r);
+      sync(r);
     });
     on('game:draw', ({ end, version }) => {
       const r = myRoom(); const seat = seatOf(r); const g = fresh(r, version);
